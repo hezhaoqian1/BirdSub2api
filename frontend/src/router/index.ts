@@ -187,14 +187,19 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    // 价格看板（fork）：沿用模型广场的入口、开关与路由守卫，页面换成新的价目页。
     path: '/model-plaza',
     name: 'ModelPlaza',
-    component: () => import('@/views/ModelPlazaView.vue'),
+    component: () => import('@/views/PricingBoardView.vue'),
     meta: {
       requiresAuth: false,
-      title: 'Model Plaza',
-      titleKey: 'modelPlaza.title'
+      title: 'Pricing',
+      titleKey: 'pricingBoard.title'
     }
+  },
+  {
+    path: '/pricing',
+    redirect: (to) => ({ path: '/model-plaza', query: to.query })
   },
 
   // ==================== User Routes ====================
