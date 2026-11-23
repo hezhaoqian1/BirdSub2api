@@ -491,8 +491,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 							strings.Contains(m, "function_response")
 					}
 
-					// 避免在重试预算已耗尽时再发起额外请求
-					if time.Since(retryStart) >= maxRetryElapsed {
+					// 避免在重试预算已耗尽时再发起额外请求。签名整流使用独立的更长预算：
+					// 混池上游常在池内重试 20~50 秒后才返回签名 400，按 maxRetryElapsed(10s) 永远不会触发。
+					if time.Since(retryStart) >= signatureRectifyMaxElapsed {
 						resp.Body = io.NopCloser(bytes.NewReader(respBody))
 						break
 					}
