@@ -83,6 +83,33 @@ describe('DataTable', () => {
     expect(nameHeader.findAll('svg')[1].classes()).toContain('text-primary-600')
   })
 
+  it('starts a column at its firstSortOrder, then toggles as usual', async () => {
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [
+          { key: 'name', label: 'Name', sortable: true },
+          { key: 'load', label: 'Load', sortable: true, firstSortOrder: 'desc' as const }
+        ],
+        data: [{ id: 1, name: 'Alpha', load: 2 }],
+        serverSideSort: true,
+        defaultSortKey: 'name',
+        defaultSortOrder: 'asc'
+      }
+    })
+    await wrapper.vm.$nextTick()
+
+    const [nameHeader, loadHeader] = wrapper.findAll('th')
+    await loadHeader.trigger('click')
+    await loadHeader.trigger('click')
+    await nameHeader.trigger('click')
+
+    expect(wrapper.emitted('sort')).toEqual([
+      ['load', 'desc'],
+      ['load', 'asc'],
+      ['name', 'asc']
+    ])
+  })
+
   it('renders every row with no virtual padding spacer for small datasets (virtualization off)', async () => {
     const data = Array.from({ length: 8 }, (_, i) => ({ id: i + 1, name: `Row ${i + 1}` }))
     const wrapper = mount(DataTable, {
