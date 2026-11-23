@@ -357,6 +357,21 @@ func TestPricingBoardListGroups_CachesAndPropagatesErrors(t *testing.T) {
 	require.Len(t, out, 1)
 }
 
+func TestPricingBoardExampleGroupIDs(t *testing.T) {
+	t.Setenv(pricingBoardExampleGroupsEnv, "")
+	require.Nil(t, PricingBoardExampleGroupIDs())
+
+	// 保持配置顺序；非法项、非正数和重复项被忽略；中英文逗号、分号、空格都可分隔。
+	t.Setenv(pricingBoardExampleGroupsEnv, " 38, 13，30;42 abc,-5,0,13 ")
+	require.Equal(t, []int64{38, 13, 30, 42}, PricingBoardExampleGroupIDs())
+
+	t.Setenv(pricingBoardExampleGroupsEnv, "1,2,3,4,5,6,7,8")
+	require.Len(t, PricingBoardExampleGroupIDs(), pricingBoardMaxExampleGroups)
+
+	t.Setenv(pricingBoardExampleGroupsEnv, "none")
+	require.Nil(t, PricingBoardExampleGroupIDs())
+}
+
 func TestPricingBoardUSDCNYRate(t *testing.T) {
 	t.Setenv(pricingBoardUSDCNYRateEnv, "")
 	require.Equal(t, pricingBoardDefaultUSDCNYRate, PricingBoardUSDCNYRate())

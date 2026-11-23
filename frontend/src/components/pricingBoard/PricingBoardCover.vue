@@ -114,19 +114,38 @@ interface Preset {
 
 const MAX_PRESETS = 4
 
+/** 一个分组能当例子的前提：有可比的折扣，且至少有一个带官方输出价的模型；取首个（最新）模型。 */
+function presetOf(group: BoardGroupView): Preset | null {
+  if (group.ratio === null || group.rate <= 0) return null
+  const model = group.models.find((m) => m.output?.officialCny != null)
+  return model ? { group, model } : null
+}
+
+/** 管理员指定的演示分组：按配置顺序，跳过当前看不到或没法比价的分组。 */
+const pinnedPresets = computed<Preset[]>(() => {
+  const picked: Preset[] = []
+  for (const id of props.board.exampleGroupIds) {
+    const group = props.board.groups.find((g) => g.id === id)
+    const preset = group ? presetOf(group) : null
+    if (preset) picked.push(preset)
+  }
+  return picked
+})
+
 /**
- * 演示用的例子：每个家族取最便宜的分组及其首个（最新）有官方价的模型，折扣最大的排在前面
- * （默认例子与标题里的「低至」一致）。只要有人民币计价的家族，就保证其中一个例子是它，
- * 这样两种算法（美元 ÷ 汇率、人民币倍率即折扣）都能演示到。
+ * 演示用的例子。管理员指定了分组就按指定的来；否则自动挑：每个家族取最便宜的分组，
+ * 折扣最大的排在前面（默认例子与标题里的「低至」一致），并且只要有人民币计价的家族，
+ * 就保证其中一个例子是它，这样两种算法（美元 ÷ 汇率、人民币倍率即折扣）都能演示到。
  */
 const presets = computed<Preset[]>(() => {
+  if (pinnedPresets.value.length > 0) return pinnedPresets.value
   const candidates: Preset[] = []
   for (const vendor of props.board.vendors) {
     for (const group of props.board.groups) {
-      if (group.vendor !== vendor || group.ratio === null || group.rate <= 0) continue
-      const model = group.models.find((m) => m.output?.officialCny != null)
-      if (model) {
-        candidates.push({ group, model })
+      if (group.vendor !== vendor) continue
+      const preset = presetOf(group)
+      if (preset) {
+        candidates.push(preset)
         break
       }
     }

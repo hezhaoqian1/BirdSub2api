@@ -117,6 +117,14 @@ func newPricingBoardHandlerForTest(settings map[string]string) *PricingBoardHand
 	)
 }
 
+func TestPricingBoardVisibleExamples(t *testing.T) {
+	visible := map[int64]struct{}{13: {}, 30: {}, 42: {}}
+	// 保持配置顺序，去掉本次请求看不到的分组。
+	require.Equal(t, []int64{13, 30, 42}, pricingBoardVisibleExamples([]int64{38, 13, 30, 42}, visible))
+	require.Nil(t, pricingBoardVisibleExamples([]int64{38}, visible))
+	require.Nil(t, pricingBoardVisibleExamples(nil, visible))
+}
+
 func TestPricingBoardHandler_FollowsModelPlazaSwitches(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	serve := func(settings map[string]string) *httptest.ResponseRecorder {
@@ -158,4 +166,6 @@ func TestPricingBoardHandler_FollowsModelPlazaSwitches(t *testing.T) {
 	require.Equal(t, 1.0, body.Data.CreditPerCNY)
 	require.NotNil(t, body.Data.Groups)
 	require.Empty(t, body.Data.Groups)
+	// 没有可见的演示分组时不下发该字段。
+	require.NotContains(t, w.Body.String(), "example_group_ids")
 }

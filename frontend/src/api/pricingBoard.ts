@@ -77,6 +77,8 @@ export interface PricingBoardResponse {
   credit_per_cny: number
   /** 充值手续费百分比（0 = 无）；折扣不含手续费。 */
   recharge_fee_rate: number
+  /** 顶部折扣演示区指定展示的分组（按顺序）；未配置时缺省，页面自行挑选。 */
+  example_group_ids?: number[]
   groups: PricingBoardGroup[]
 }
 

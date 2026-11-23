@@ -200,6 +200,14 @@ describe('pricing board math', () => {
     expect(board.bestRatio).toBeNull()
     expect(board.fx).toBe(6.7)
     expect(board.creditPerCny).toBe(1)
+    expect(board.exampleGroupIds).toEqual([])
+  })
+
+  it('passes through the example groups picked by the admin, in order', () => {
+    const board = buildBoard(
+      response([group({ id: 38, models: [model('gpt-6.2-sol', 2, 10)] })], { example_group_ids: [38, 13] })
+    )
+    expect(board.exampleGroupIds).toEqual([38, 13])
   })
 })
 

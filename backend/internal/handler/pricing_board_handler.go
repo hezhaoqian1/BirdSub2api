@@ -102,7 +102,10 @@ type pricingBoardResponse struct {
 	// CreditPerCNY 充值 ¥1 到账的额度（BALANCE_RECHARGE_MULTIPLIER）。
 	CreditPerCNY float64 `json:"credit_per_cny"`
 	// RechargeFeeRate 充值手续费百分比（0 表示无）；价目页的折扣不含手续费。
-	RechargeFeeRate float64             `json:"recharge_fee_rate"`
+	RechargeFeeRate float64 `json:"recharge_fee_rate"`
+	// ExampleGroupIDs 顶部折扣演示区指定展示的分组（按顺序），只含本次请求可见的分组；
+	// 未配置或都不可见时省略，页面自行挑选。
+	ExampleGroupIDs []int64             `json:"example_group_ids,omitempty"`
 	Groups          []pricingBoardGroup `json:"groups"`
 }
 
@@ -162,12 +165,14 @@ func (h *PricingBoardHandler) Get(c *gin.Context) {
 
 	acceptLanguage := c.GetHeader("Accept-Language")
 	out := make([]pricingBoardGroup, 0, len(groups))
+	visible := make(map[int64]struct{}, len(groups))
 	for i := range groups {
 		g := &groups[i]
 		if !pricingBoardGroupVisible(g, allowedGroups, restrictPublicGroups) {
 			continue
 		}
 		out = append(out, toPricingBoardGroupDTO(g, userRates, acceptLanguage))
+		visible[g.ID] = struct{}{}
 	}
 
 	// 可匿名访问且文案随语言变化：提示中间缓存按语言区分（追加，CORS 已写 Vary: Origin）。
@@ -177,8 +182,21 @@ func (h *PricingBoardHandler) Get(c *gin.Context) {
 		USDCNYRate:      service.PricingBoardUSDCNYRate(),
 		CreditPerCNY:    creditPerCNY,
 		RechargeFeeRate: feeRate,
+		ExampleGroupIDs: pricingBoardVisibleExamples(service.PricingBoardExampleGroupIDs(), visible),
 		Groups:          out,
 	})
+}
+
+// pricingBoardVisibleExamples 从配置的演示分组里去掉本次请求看不到的分组（保持配置顺序），
+// 避免把不可见分组的 ID 透给客户端。
+func pricingBoardVisibleExamples(ids []int64, visible map[int64]struct{}) []int64 {
+	var out []int64
+	for _, id := range ids {
+		if _, ok := visible[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // pricingBoardGroupVisible 与模型广场的橱窗可见性一致：专属分组（以及开启了公开分组
