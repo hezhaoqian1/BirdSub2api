@@ -30,6 +30,10 @@ const (
 	pricingBoardUSDCNYRateEnv     = "PRICING_BOARD_USD_CNY_RATE"
 	pricingBoardDefaultUSDCNYRate = 6.7
 	pricingBoardCacheTTL          = 60 * time.Second
+
+	pricingBoardExampleGroupsEnv = "PRICING_BOARD_EXAMPLE_GROUP_IDS"
+	// pricingBoardMaxExampleGroups 演示区是一排按钮，放太多会挤成多行。
+	pricingBoardMaxExampleGroups = 6
 )
 
 // PricingBoardUSDCNYRate 返回价目页把美元官方价折成人民币时使用的参考汇率。
@@ -44,6 +48,35 @@ func PricingBoardUSDCNYRate() float64 {
 		return pricingBoardDefaultUSDCNYRate
 	}
 	return rate
+}
+
+// PricingBoardExampleGroupIDs 返回价目页顶部「折扣怎么算」演示区指定展示的分组，
+// 顺序即按钮顺序。由环境变量 PRICING_BOARD_EXAMPLE_GROUP_IDS 配置（逗号分隔的分组 ID）；
+// 未配置时返回 nil，页面按「各模型家族倍率最低的分组」自动挑选。
+// 非法项与重复项被忽略，最多取 pricingBoardMaxExampleGroups 个。
+func PricingBoardExampleGroupIDs() []int64 {
+	raw := strings.TrimSpace(os.Getenv(pricingBoardExampleGroupsEnv))
+	if raw == "" {
+		return nil
+	}
+	isSeparator := func(r rune) bool { return r == ',' || r == '，' || r == ';' || r == ' ' }
+	seen := make(map[int64]struct{})
+	var ids []int64
+	for _, part := range strings.FieldsFunc(raw, isSeparator) {
+		id, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+		if len(ids) == pricingBoardMaxExampleGroups {
+			break
+		}
+	}
+	return ids
 }
 
 // PricingBoardPrices token 单价（额度/token）。nil 表示该项无价。

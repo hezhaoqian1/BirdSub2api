@@ -226,6 +226,29 @@ describe('PricingBoardContent', () => {
     expect(sol!.find('.pb-cmp-row.ref .pb-p').text()).toBe('¥13.40 / ¥67.00')
   })
 
+  it('picks the worked examples itself: cheapest group per family, biggest discount first', () => {
+    const picker = mountBoard().findAll('.pb-picker button')
+    expect(picker.map((button) => button.text())).toEqual(['GPT 福利分组 ×0.14', 'DeepSeek 官方渠道 ×0.4'])
+    expect(picker[0].attributes('aria-pressed')).toBe('true')
+  })
+
+  it('uses the example groups chosen by the admin, in that order', () => {
+    // 21 只有按张计费的生图模型、999 不存在：都没法演示折扣，跳过。
+    const wrapper = mountBoard({ response: { ...response, example_group_ids: [42, 21, 54, 999] } })
+    const picker = wrapper.findAll('.pb-picker button')
+    expect(picker.map((button) => button.text())).toEqual(['DeepSeek 官方渠道 ×0.4', 'GPT 官key ×0.7'])
+    expect(picker[0].attributes('aria-pressed')).toBe('true')
+    // 默认例子是第一个指定的分组：国产模型倍率 0.4 → 4 折。
+    expect(wrapper.find('.pb-calc li.final .pb-v').text()).toBe('¥5.40')
+
+    // 指定的分组一个都用不上时退回自动挑选。
+    const fallback = mountBoard({ response: { ...response, example_group_ids: [999] } })
+    expect(fallback.findAll('.pb-picker button').map((button) => button.text())).toEqual([
+      'GPT 福利分组 ×0.14',
+      'DeepSeek 官方渠道 ×0.4'
+    ])
+  })
+
   it('copies a model name', async () => {
     const wrapper = mountBoard()
     await wrapper.find('[data-group-id="37"] .pb-copy').trigger('click')

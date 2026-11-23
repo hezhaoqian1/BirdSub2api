@@ -152,6 +152,8 @@ export interface BoardView {
   modelCount: number
   /** 全站最低折扣比；没有可比价的分组时为 null。 */
   bestRatio: number | null
+  /** 管理员指定的折扣演示分组（按顺序）；空数组表示未指定。 */
+  exampleGroupIds: number[]
 }
 
 function positive(value: number | null | undefined, fallback: number): number {
@@ -271,7 +273,8 @@ export function buildBoard(resp: PricingBoardResponse | null | undefined): Board
     groups,
     vendors: BOARD_VENDORS.map((v) => v.id).filter((id) => groups.some((g) => g.vendor === id)),
     modelCount: names.size,
-    bestRatio: ratios.length > 0 ? Math.min(...ratios) : null
+    bestRatio: ratios.length > 0 ? Math.min(...ratios) : null,
+    exampleGroupIds: (resp?.example_group_ids ?? []).filter((id) => Number.isInteger(id))
   }
 }
 
