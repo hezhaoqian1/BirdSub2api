@@ -116,6 +116,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 
 	var resp *http.Response
 	retryStart := time.Now()
+	signatureRectified := false
 	for attempt := 1; attempt <= maxRetryAttempts; attempt++ {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, streamToUpstream)
 		upstreamReq, wireBody, err := s.buildUpstreamRequestAnthropicAPIKeyPassthrough(upstreamCtx, c, account, input.Body, token)
@@ -142,7 +143,26 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 			})
 		}
 
-		// 透传分支禁止 400 请求体降级重试（该重试会改写请求体）
+		// thinking 签名 400 的整流重试：透传分支唯一会改写请求体的重试。仅在管理员开启
+		// 「请求整流器 → API Key 签名整流」时生效（默认关闭，关闭时保持纯透传），只把历史
+		// thinking block 降级成文本后在同账号重发一次（见 gateway_signature_rectify_retry.go）。
+		if !signatureRectified && attempt < maxRetryAttempts {
+			if filtered, ok := s.signatureRectifyRetryBody(ctx, c, account, resp, input.Body, input.RequestModel,
+				safeUpstreamURL(upstreamReq.URL.String()), true, time.Since(retryStart)); ok {
+				_ = resp.Body.Close()
+				signatureRectified = true
+				input.Body = filtered
+				if input.Parsed != nil {
+					// 每次账号尝试的 ParsedRequest 都是独立 clone，同步成实际发送的 body 不影响后续 failover。
+					if err := input.Parsed.ReplaceBody(input.Body); err != nil {
+						return nil, err
+					}
+				}
+				continue
+			}
+		}
+
+		// 透传分支禁止其余 400 请求体降级重试（该重试会改写请求体）
 		if resp.StatusCode >= 400 && resp.StatusCode != 400 && s.shouldRetryUpstreamError(account, resp.StatusCode) {
 			// 客户端原因的终止性错误（如 Claude 拒答后会话被锁）：同账号重试必然失败，直接交给后续 failover 判定。
 			if s.peekClientCausedTerminal(resp) {

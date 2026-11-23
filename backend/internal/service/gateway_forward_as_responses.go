@@ -118,6 +118,10 @@ func (s *GatewayService) ForwardAsResponses(
 		anthropicBody = s.applyClaudeCodeOAuthMimicryToBody(ctx, c, account, anthropicBody, anthropicReq.System, mappedModel)
 	}
 
+	// 6.5 API Key 账号：转换出的请求体不带任何缓存断点，自动补齐，否则上游每次都按全价输入计费
+	// （见 gateway_converted_cache_breakpoints.go）。
+	anthropicBody = applyConvertedCacheBreakpointsForAccount(account, anthropicBody, mappedModel)
+
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
 
@@ -137,6 +141,8 @@ func (s *GatewayService) ForwardAsResponses(
 	var upstreamReq *http.Request
 	var forwardedBody []byte
 	var resp *http.Response
+	sendStart := time.Now()
+	signatureRectified := false
 	for retriedRotatedToken := false; ; {
 		upstreamCtx, releaseUpstreamCtx := detachStreamUpstreamContext(ctx, reqStream)
 		upstreamReq, forwardedBody, err = s.buildUpstreamRequest(upstreamCtx, c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
@@ -158,6 +164,17 @@ func (s *GatewayService) ForwardAsResponses(
 				_ = resp.Body.Close()
 				token = rotatedToken
 				retriedRotatedToken = true
+				continue
+			}
+		}
+		// thinking 签名 400：把历史 thinking block 降级成文本后在同账号重试一次
+		// （受「请求整流器」设置控制，见 gateway_signature_rectify_retry.go）。
+		if !signatureRectified {
+			if filtered, ok := s.signatureRectifyRetryBody(ctx, c, account, resp, anthropicBody, mappedModel,
+				safeUpstreamURL(upstreamReq.URL.String()), false, time.Since(sendStart)); ok {
+				_ = resp.Body.Close()
+				anthropicBody = filtered
+				signatureRectified = true
 				continue
 			}
 		}
