@@ -481,6 +481,53 @@ describe('admin UsersView', () => {
     )
   })
 
+  it('shows the current concurrency column and restores its server sort', async () => {
+    localStorage.setItem('admin-users-table-sort', JSON.stringify({ key: 'current_concurrency', order: 'desc' }))
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          DataTable: DataTableStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          EmptyState: true,
+          GroupBadge: true,
+          Select: true,
+          UserAttributesConfigModal: true,
+          UserConcurrencyCell: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          BulkEditUserModal: BulkEditUserModalStub,
+          UserPlatformQuotaModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          GroupReplaceModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+
+    const visibleColumns = wrapper.get('[data-test="columns"]').text().split(',')
+    expect(visibleColumns).toContain('current_concurrency')
+    expect(listUsers).toHaveBeenLastCalledWith(
+      1,
+      20,
+      expect.objectContaining({
+        sort_by: 'current_concurrency',
+        sort_order: 'desc'
+      }),
+      expect.any(Object)
+    )
+  })
+
   it('clears usage current-page sort when switching to last_used_at server sort', async () => {
     vi.useFakeTimers()
     localStorage.setItem('user-column-settings-version', '3')

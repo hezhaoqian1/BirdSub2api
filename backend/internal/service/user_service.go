@@ -74,6 +74,11 @@ type UserListFilters struct {
 	// group types since it matches the key's group directly, not allowed_groups.
 	APIKeyGroupID int64
 	Attributes    map[int64]string // Custom attribute filters: attributeID -> value
+	// IDs restricts results to these user IDs (nil/empty = no restriction).
+	// ExcludeIDs removes these user IDs. Used by the admin list's
+	// current-concurrency sort to split active users from idle ones.
+	IDs        []int64
+	ExcludeIDs []int64
 	// IncludeSubscriptions controls whether ListWithFilters should load active subscriptions.
 	// For large datasets this can be expensive; admin list pages should enable it on demand.
 	// nil means not specified (default: load subscriptions for backward compatibility).

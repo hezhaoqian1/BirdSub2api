@@ -157,7 +157,19 @@ func (h *UserHandler) List(c *gin.Context) {
 		filters.IncludeSubscriptions = &includeSubscriptions
 	}
 
-	users, total, err := h.adminService.ListUsers(c.Request.Context(), page, pageSize, filters, sortBy, sortOrder)
+	var (
+		users []service.User
+		total int64
+		err   error
+		// sortCounts is set when the list was ordered by current concurrency;
+		// the response then shows the same counts the order was built from.
+		sortCounts map[int64]int
+	)
+	if principal == nil && service.IsUserSortByCurrentConcurrency(sortBy) {
+		users, total, sortCounts, err = h.listUsersByCurrentConcurrency(c.Request.Context(), page, pageSize, filters, sortOrder)
+	} else {
+		users, total, err = h.adminService.ListUsers(c.Request.Context(), page, pageSize, filters, sortBy, sortOrder)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -174,7 +186,7 @@ func (h *UserHandler) List(c *gin.Context) {
 
 	// Batch get current concurrency (nil map if unavailable)
 	var loadInfo map[int64]*service.UserLoadInfo
-	if len(users) > 0 && h.concurrencyService != nil {
+	if sortCounts == nil && len(users) > 0 && h.concurrencyService != nil {
 		usersConcurrency := make([]service.UserWithConcurrency, len(users))
 		for i := range users {
 			usersConcurrency[i] = service.UserWithConcurrency{
@@ -191,7 +203,9 @@ func (h *UserHandler) List(c *gin.Context) {
 		out[i] = UserWithConcurrency{
 			AdminUser: *dto.UserFromServiceAdmin(&users[i]),
 		}
-		if info := loadInfo[users[i].ID]; info != nil {
+		if sortCounts != nil {
+			out[i].CurrentConcurrency = sortCounts[users[i].ID]
+		} else if info := loadInfo[users[i].ID]; info != nil {
 			out[i].CurrentConcurrency = info.CurrentConcurrency
 		}
 	}

@@ -578,6 +578,13 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 		))
 	}
 
+	if len(filters.IDs) > 0 {
+		q = q.Where(dbuser.IDIn(filters.IDs...))
+	}
+	if len(filters.ExcludeIDs) > 0 {
+		q = q.Where(dbuser.IDNotIn(filters.ExcludeIDs...))
+	}
+
 	// If attribute filters are specified, we need to filter by user IDs first
 	var allowedUserIDs []int64
 	if len(filters.Attributes) > 0 {

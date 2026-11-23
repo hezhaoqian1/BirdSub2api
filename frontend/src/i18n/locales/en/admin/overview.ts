@@ -623,6 +623,7 @@ export default {
         usageOpenAI: 'Usage (OpenAI)',
         usageGemini: 'Usage (Gemini)',
         usageAntigravity: 'Usage (Antigravity)',
+        currentConcurrency: 'Current Concurrency',
         concurrency: 'Concurrency',
         status: 'Status',
         lastActive: 'Last Active',

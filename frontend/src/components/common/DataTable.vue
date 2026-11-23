@@ -669,7 +669,8 @@ watch(actionsExpanded, async () => {
 })
 
 const handleSort = (key: string) => {
-  let newOrder: 'asc' | 'desc' = 'asc'
+  let newOrder: 'asc' | 'desc' =
+    props.columns.find((column) => column.key === key)?.firstSortOrder ?? 'asc'
   if (sortKey.value === key) {
     newOrder = sortOrder.value === 'asc' ? 'desc' : 'asc'
   }
