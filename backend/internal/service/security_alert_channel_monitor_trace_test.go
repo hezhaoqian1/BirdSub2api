@@ -98,14 +98,14 @@ func TestChannelMonitorNotifierTracesGatewayChannel(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("FROM usage_logs u LEFT JOIN accounts a")).
 		WithArgs(int64(125), since, "gpt-5.6", channelMonitorTraceRowLimit).
 		WillReturnRows(sqlmock.NewRows([]string{"account_id", "name", "duration_ms"}).
-			AddRow(182, "ApiMars", 105105).AddRow(182, "ApiMars", 1500))
+			AddRow(182, "ApiMars", 105105).AddRow(182, "ApiMars", 11600).AddRow(182, "ApiMars", 1500))
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, name FROM accounts WHERE id = ANY($1)")).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(55, "KDawg"))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO security_alert_events")).
-		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控连续失败", bodyContains{
-			"连续 3 次请求出错，最近一次 2026-10-29 09:00:00\n原因（3 次相同）：30 秒内没等到响应头（请求已发出，对方一直没回）\n错误：do request:",
+		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控出错", bodyContains{
+			"请求出错，检测于 2026-10-29 09:00:00\n原因（3 次相同）：30 秒内没等到响应头（请求已发出，对方一直没回）\n错误：do request:",
 			"\n分组：GPT 独享分组（#46）\n出错渠道（网关记录）：\n" +
-				"· #182 ApiMars：上游 524 ×2；仍在处理（已 32 秒）；超过 30 秒才成功（耗时 105 秒）；30 秒内正常返回\n" +
+				"· #182 ApiMars：上游 524 ×2；仍在处理（已 32 秒）；超过 30 秒才成功（耗时 105 秒）；6–30 秒才返回（耗时 12 秒）；6 秒内正常返回\n" +
 				"· #27 zzone：上游 403：Insufficient account balance\n",
 			"· #55 KDawg：仍在处理（已 5 秒）",
 			"· 未分到账号：网关 503：No available accounts",
@@ -132,7 +132,7 @@ func TestChannelMonitorNotifierExternalEndpoint(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta("FROM api_keys k LEFT JOIN groups g")).WithArgs("sk-elsewhere").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "group_id", "name"}))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO security_alert_events")).
-		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控连续失败", bodyContains{
+		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控出错", bodyContains{
 			"错误：HTTP 502 bad gateway\n出错渠道：外部地址 datayes.coincoin.ai（不经过本站网关，查不到它背后的上游账号）",
 		}).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -154,7 +154,7 @@ func TestChannelMonitorNotifierTraceErrorStillAlerts(t *testing.T) {
 	expectChannelMonitorClaim(mock, checkedAt, true)
 	mock.ExpectQuery(regexp.QuoteMeta("FROM api_keys k LEFT JOIN groups g")).WillReturnError(context.DeadlineExceeded)
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO security_alert_events")).
-		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控连续失败", bodyContains{
+		WithArgs(sqlmock.AnyArg(), securityAlertKindChannelMonitor, "warning", "渠道监控出错", bodyContains{
 			"错误：HTTP 502 bad gateway",
 			"出错渠道：查询网关记录失败，没能回查",
 		}).
@@ -173,7 +173,7 @@ func TestChannelMonitorTraceListsAtMostFiveAccounts(t *testing.T) {
 		trace.account(id, "acct").addError("上游 502")
 	}
 	trace.account(7, "").addError("上游 502")
-	lines := trace.render()
+	lines := trace.render("出错渠道（网关记录）：")
 	require.Len(t, lines, 1+channelMonitorTraceMaxAccounts+1)
 	require.Equal(t, "· #7 acct：上游 502 ×2", lines[1])
 	require.Equal(t, "· 另有 2 个账号未列出", lines[len(lines)-1])

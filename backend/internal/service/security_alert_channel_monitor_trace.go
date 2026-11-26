@@ -69,6 +69,39 @@ func channelMonitorReasonLine(alert channelMonitorFailureAlert) string {
 	return "原因：" + strings.Join(parts, "；")
 }
 
+// channelMonitorAllSlow 这轮几次异常都是「成功但太慢」（slow response），而不是配额提示之类的降级。
+func channelMonitorAllSlow(alert channelMonitorFailureAlert) bool {
+	samples := alert.Failures
+	if len(samples) == 0 {
+		samples = []channelMonitorFailureSample{{Status: alert.Status, Message: alert.Message}}
+	}
+	for _, sample := range samples {
+		if sample.Status != MonitorStatusDegraded ||
+			!strings.HasPrefix(strings.ToLower(strings.TrimSpace(sample.Message)), "slow response") {
+			return false
+		}
+	}
+	return true
+}
+
+// channelMonitorLatencyLine 列出这轮几次检测的耗时，如「耗时：9.7 秒、11.2 秒、13.1 秒」。
+func channelMonitorLatencyLine(alert channelMonitorFailureAlert) string {
+	parts := make([]string, 0, len(alert.Failures))
+	for _, sample := range alert.Failures {
+		if sample.LatencyMs != nil {
+			parts = append(parts, formatChannelMonitorSeconds(*sample.LatencyMs))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "耗时：" + strings.Join(parts, "、")
+}
+
+func formatChannelMonitorSeconds(ms int) string {
+	return strconv.FormatFloat(float64(ms)/1000, 'f', 1, 64) + " 秒"
+}
+
 var channelMonitorHTTPStatusPattern = regexp.MustCompile(`^upstream http (\d{3})\b`)
 
 // channelMonitorFailureReason 把监控的一条报错翻成中文原因（不含原文，原文另起一行）。
@@ -209,7 +242,11 @@ func (n *channelMonitorWeComNotifier) channelMonitorChannelLines(ctx context.Con
 	if trace.empty() {
 		return append(lines, "出错渠道：网关里还没有这几次请求的记录（可能没到网关，或刚发出还在路上）")
 	}
-	return append(lines, trace.render()...)
+	header := "出错渠道（网关记录）："
+	if alert.degradedOnly() {
+		header = "涉及渠道（网关记录）："
+	}
+	return append(lines, trace.render(header)...)
 }
 
 func channelMonitorEndpointHost(endpoint string) string {
@@ -441,10 +478,13 @@ type channelMonitorAccountTrace struct {
 	errorCounts map[string]int
 	errorTotal  int
 
-	// 网关最终成功的请求按监控等响应头的时限分两类：超时的（监控已放弃）和按时的。
-	slowCount int
-	slowMaxMs int
-	okCount   int
+	// 网关最终成功的请求分三类：超过监控等响应头时限的（监控已放弃）、超过降级阈值的
+	// （监控记为降级）和正常的。
+	slowCount     int
+	slowMaxMs     int
+	degradedCount int
+	degradedMaxMs int
+	okCount       int
 
 	inFlight       int
 	inFlightMaxAge int64
@@ -459,13 +499,20 @@ func (a *channelMonitorAccountTrace) addError(label string) {
 }
 
 func (a *channelMonitorAccountTrace) addSuccess(durationMs int) {
-	if time.Duration(durationMs)*time.Millisecond < monitorResponseHeaderTimeout {
+	duration := time.Duration(durationMs) * time.Millisecond
+	switch {
+	case duration < monitorDegradedThreshold:
 		a.okCount++
-		return
-	}
-	a.slowCount++
-	if durationMs > a.slowMaxMs {
-		a.slowMaxMs = durationMs
+	case duration < monitorResponseHeaderTimeout:
+		a.degradedCount++
+		if durationMs > a.degradedMaxMs {
+			a.degradedMaxMs = durationMs
+		}
+	default:
+		a.slowCount++
+		if durationMs > a.slowMaxMs {
+			a.slowMaxMs = durationMs
+		}
 	}
 }
 
@@ -476,9 +523,9 @@ func (a *channelMonitorAccountTrace) addInFlight(ageSeconds int64) {
 	}
 }
 
-// problems 出错、超时后才成功、仍卡着的次数。
+// problems 出错、慢（降级或超时后才成功）、仍卡着的次数。
 func (a *channelMonitorAccountTrace) problems() int {
-	return a.errorTotal + a.slowCount + a.inFlight
+	return a.errorTotal + a.slowCount + a.degradedCount + a.inFlight
 }
 
 func (a *channelMonitorAccountTrace) render() string {
@@ -509,8 +556,17 @@ func (a *channelMonitorAccountTrace) render() string {
 			parts = append(parts, fmt.Sprintf("超过 %d 秒才成功 ×%d（最长 %d 秒）", timeoutSeconds, a.slowCount, seconds))
 		}
 	}
+	degradedSeconds := int(monitorDegradedThreshold / time.Second)
+	if a.degradedCount > 0 {
+		seconds := (a.degradedMaxMs + 500) / 1000
+		if a.degradedCount == 1 {
+			parts = append(parts, fmt.Sprintf("%d–%d 秒才返回（耗时 %d 秒）", degradedSeconds, timeoutSeconds, seconds))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d–%d 秒才返回 ×%d（最长 %d 秒）", degradedSeconds, timeoutSeconds, a.degradedCount, seconds))
+		}
+	}
 	if a.okCount > 0 {
-		parts = append(parts, withChannelMonitorCount(fmt.Sprintf("%d 秒内正常返回", timeoutSeconds), a.okCount))
+		parts = append(parts, withChannelMonitorCount(fmt.Sprintf("%d 秒内正常返回", degradedSeconds), a.okCount))
 	}
 	return "· " + label + "：" + strings.Join(parts, "；")
 }
@@ -552,12 +608,12 @@ func (t *channelMonitorTrace) empty() bool {
 }
 
 // render 出问题次数多的账号排前面。
-func (t *channelMonitorTrace) render() []string {
+func (t *channelMonitorTrace) render(header string) []string {
 	accounts := append([]*channelMonitorAccountTrace(nil), t.accounts...)
 	sort.SliceStable(accounts, func(i, j int) bool {
 		return accounts[i].problems() > accounts[j].problems()
 	})
-	lines := []string{"出错渠道（网关记录）："}
+	lines := []string{header}
 	for i, acc := range accounts {
 		if i == channelMonitorTraceMaxAccounts {
 			lines = append(lines, fmt.Sprintf("· 另有 %d 个账号未列出", len(accounts)-i))

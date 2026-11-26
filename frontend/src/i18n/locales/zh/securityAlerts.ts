@@ -32,7 +32,7 @@ export default {
   "channelRechargeHint": "余额告警过的渠道检测到充值（包括只充了一部分）时推送一条：充值前后余额、近 24 小时用量和按这个用量能撑多久。",
   "quotaErrorNotify": "渠道因额度不足被停用时提醒",
   "quotaErrorHint": "查不到余额的渠道只能靠上游报错发现。",
-  "channelMonitorNotify": "渠道监控连续失败时提醒",
+  "channelMonitorNotify": "渠道监控出错或连续变慢时提醒",
   "channelMonitorHint": "渠道监控主模型连续 3 次检测失败时推送一次，恢复正常后再推送一次。",
   "channelFidelityNotify": "渠道保真体检不通过时提醒",
   "channelFidelityHint": "DeepSeek 上游丢掉 system 提示词、关不掉思考、不认 JSON 模式或 prompt_tokens 偏离基线时，Gemini VT 渠道混用或兜底到 AI Studio（签名不是 Vertex 格式、读不了 gs:// 视频、旧签名被拒、返回缺 responseId）时，复测确认后推送一次，恢复后再推送一次。停止调度的账号只记录不推送。体检设置在「渠道监控 → 保真体检」。",

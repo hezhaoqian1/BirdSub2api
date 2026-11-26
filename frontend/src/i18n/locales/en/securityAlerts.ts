@@ -32,7 +32,7 @@ export default {
   "channelRechargeHint": "After a balance alert, pushes once when a recharge (even a partial one) is detected: balance before and after, the last 24 hours of spend, and how long the new balance lasts at that rate.",
   "quotaErrorNotify": "Alert when a channel is disabled for insufficient quota",
   "quotaErrorHint": "The only signal for channels whose balance cannot be read.",
-  "channelMonitorNotify": "Alert when a channel monitor keeps failing",
+  "channelMonitorNotify": "Alert when a channel monitor errors or stays slow",
   "channelMonitorHint": "Pushed once after 3 consecutive primary-model check failures, and once more when the channel recovers.",
   "channelFidelityNotify": "Alert when a channel fails the fidelity probe",
   "channelFidelityHint": "Pushed once, after a recheck confirms it, when a DeepSeek upstream drops the system prompt, ignores thinking-off or JSON mode, or its prompt_tokens drift from the baseline, or when a Gemini VT channel mixes in or falls back to AI Studio (non-Vertex signature, gs:// video not read, previous signature rejected, responseId missing); and once more on recovery. Unschedulable accounts are recorded only. Probe settings live under Channel Monitor → Fidelity.",

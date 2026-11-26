@@ -51,6 +51,7 @@ func (s *SecurityAlertService) channelMonitorNotifyEnabled(ctx context.Context) 
 }
 
 // NotifyFailure 抢到这轮故障的告警记录后写入 outbox；记录已存在说明其他实例推送过。
+// 出错推「渠道监控出错」；连续降级推「渠道监控变慢」（全是慢响应时）或「渠道监控连续降级」。
 func (n *channelMonitorWeComNotifier) NotifyFailure(ctx context.Context, alert channelMonitorFailureAlert) (bool, error) {
 	s := n.alerts
 	if !s.channelMonitorNotifyEnabled(ctx) {
@@ -82,19 +83,35 @@ func (n *channelMonitorWeComNotifier) NotifyFailure(ctx context.Context, alert c
 	if strings.TrimSpace(alert.Message) != "" {
 		message = sanitizeSecurityText(alert.Message, channelMonitorAlertMessageRunes)
 	}
+	checkedText := formatSecurityTime(checkedAt, s.loc)
+	title := "渠道监控出错"
+	summary := channelMonitorStatusLabel(alert.Status) + "，检测于 " + checkedText
+	slowOnly := alert.degradedOnly() && channelMonitorAllSlow(alert)
+	if alert.degradedOnly() {
+		title = "渠道监控连续降级"
+		if slowOnly {
+			title = "渠道监控变慢"
+		}
+		summary = fmt.Sprintf("连续 %d 次降级（探测成功但耗时超过 %d 秒），最近一次 %s",
+			alert.Consecutive, int(monitorDegradedThreshold/time.Second), checkedText)
+	}
 	lines := []string{
 		"监控：" + channelMonitorLabel(alert.MonitorID, alert.MonitorName),
 		"模型：" + sanitizeSecurityText(alert.Model, 100),
-		fmt.Sprintf("连续 %d 次%s，最近一次 %s", alert.ConsecutiveFailures,
-			channelMonitorStatusLabel(alert.Status), formatSecurityTime(checkedAt, s.loc)),
-		channelMonitorReasonLine(alert),
-		"错误：" + message,
+		summary,
+	}
+	if slowOnly {
+		if latency := channelMonitorLatencyLine(alert); latency != "" {
+			lines = append(lines, latency)
+		}
+	} else {
+		lines = append(lines, channelMonitorReasonLine(alert), "错误："+message)
 	}
 	lines = append(lines, n.channelMonitorChannelLines(ctx, alert)...)
 	if err := emitSecurityAlert(ctx, tx, securityAlertDraft{
 		Kind:     securityAlertKindChannelMonitor,
 		Severity: SecurityAlertWarning,
-		Title:    "渠道监控连续失败",
+		Title:    title,
 		Lines:    lines,
 	}); err != nil {
 		return false, err
