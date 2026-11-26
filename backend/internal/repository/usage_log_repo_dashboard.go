@@ -402,6 +402,17 @@ func (r *usageLogRepository) GetUserDashboardStats(ctx context.Context, userID i
 		return nil, err
 	}
 
+	// Fork: closed hours come from usage_key_hourly_rollups (see usage_key_rollup.go).
+	if r.fillDashboardStatsFromRollup(ctx, "user_id", userID, today, true, stats) {
+		rpm, tpm, err := r.getPerformanceStats(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		stats.Rpm = rpm
+		stats.Tpm = tpm
+		return stats, nil
+	}
+
 	// 累计 Token 统计
 	totalStatsQuery := `
 		SELECT
@@ -553,6 +564,17 @@ func (r *usageLogRepository) GetAPIKeyDashboardStats(ctx context.Context, apiKey
 	// API Key 维度不需要统计 key 数量，设为 1
 	stats.TotalAPIKeys = 1
 	stats.ActiveAPIKeys = 1
+
+	// Fork: closed hours come from usage_key_hourly_rollups (see usage_key_rollup.go).
+	if r.fillDashboardStatsFromRollup(ctx, "api_key_id", apiKeyID, today, false, stats) {
+		rpm, tpm, err := r.getPerformanceStatsByAPIKey(ctx, apiKeyID)
+		if err != nil {
+			return nil, err
+		}
+		stats.Rpm = rpm
+		stats.Tpm = tpm
+		return stats, nil
+	}
 
 	// 累计 Token 统计
 	totalStatsQuery := `

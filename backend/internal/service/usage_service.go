@@ -395,6 +395,16 @@ func (s *UsageService) GetGroupStatsWithFilters(ctx context.Context, startTime, 
 
 // GetAPIKeyModelStats returns per-model usage stats for a specific API Key.
 func (s *UsageService) GetAPIKeyModelStats(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.ModelStat, error) {
+	// Fork: hourly rollup fast path (account_cost left 0; /v1/usage never shows it).
+	if fast, ok := s.usageRepo.(apiKeyUsageRollupReader); ok {
+		stats, handled, err := fast.GetAPIKeyModelStatsFast(ctx, apiKeyID, startTime, endTime)
+		if err != nil {
+			return nil, fmt.Errorf("get api key model stats: %w", err)
+		}
+		if handled {
+			return stats, nil
+		}
+	}
 	stats, err := s.usageRepo.GetModelStatsWithFilters(ctx, startTime, endTime, 0, apiKeyID, 0, 0, nil, nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("get api key model stats: %w", err)
@@ -404,9 +414,23 @@ func (s *UsageService) GetAPIKeyModelStats(ctx context.Context, apiKeyID int64, 
 
 // GetAPIKeyDailyUsage returns daily usage stats for a user's API key.
 func (s *UsageService) GetAPIKeyDailyUsage(ctx context.Context, userID, apiKeyID int64, startTime, endTime time.Time) ([]usagestats.APIKeyDailyUsagePoint, error) {
-	trend, err := s.usageRepo.GetUsageTrendWithFilters(ctx, startTime, endTime, "day", userID, apiKeyID, 0, 0, "", nil, nil, nil)
-	if err != nil {
-		return nil, fmt.Errorf("get api key daily usage: %w", err)
+	var (
+		trend   []usagestats.TrendDataPoint
+		handled bool
+		err     error
+	)
+	// Fork: hourly rollup fast path.
+	if fast, ok := s.usageRepo.(apiKeyUsageRollupReader); ok {
+		trend, handled, err = fast.GetAPIKeyDailyUsageFast(ctx, userID, apiKeyID, startTime, endTime)
+		if err != nil {
+			return nil, fmt.Errorf("get api key daily usage: %w", err)
+		}
+	}
+	if !handled {
+		trend, err = s.usageRepo.GetUsageTrendWithFilters(ctx, startTime, endTime, "day", userID, apiKeyID, 0, 0, "", nil, nil, nil)
+		if err != nil {
+			return nil, fmt.Errorf("get api key daily usage: %w", err)
+		}
 	}
 
 	points := make([]usagestats.APIKeyDailyUsagePoint, 0, len(trend))

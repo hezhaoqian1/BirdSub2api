@@ -569,6 +569,11 @@ func (r *usageLogRepository) GetBatchAPIKeyUsageStats(ctx context.Context, apiKe
 		result[id] = &BatchAPIKeyUsageStats{APIKeyID: id}
 	}
 
+	// Fork: closed hours come from usage_key_hourly_rollups (see usage_key_rollup.go).
+	if r.batchAPIKeyUsageFromRollup(ctx, normalizedAPIKeyIDs, startTime, endTime, timezone.Today(), result) {
+		return result, nil
+	}
+
 	query := `
 		SELECT
 			api_key_id,
