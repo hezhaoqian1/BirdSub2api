@@ -418,18 +418,43 @@ func finalizeAvailabilityRow(row *service.ChannelMonitorAvailability, avgLatency
 }
 
 // ListLatestForMonitorIDs 一次性查询多个监控的"每个 (monitor_id, model) 最近一条"记录。
-// 利用 PG 的 DISTINCT ON 特性，借助 (monitor_id, model, checked_at DESC) 索引可走 Index Scan。
+// DISTINCT ON 会把这些监控的全部历史（生产约 35 万行）读一遍再去重；
+// 这里改为在 (monitor_id, model, checked_at DESC) 索引上做跳跃扫描：
+// 递归 CTE 逐个找出 (monitor_id, model) 组合，再各取最新一条。结果与 DISTINCT ON 相同。
 func (r *channelMonitorRepository) ListLatestForMonitorIDs(ctx context.Context, ids []int64) (map[int64][]*service.ChannelMonitorLatest, error) {
 	out := make(map[int64][]*service.ChannelMonitorLatest, len(ids))
 	if len(ids) == 0 {
 		return out, nil
 	}
 	const q = `
-		SELECT DISTINCT ON (monitor_id, model)
-		    monitor_id, model, status, latency_ms, ping_latency_ms, checked_at, quota
-		FROM channel_monitor_histories
-		WHERE monitor_id = ANY($1)
-		ORDER BY monitor_id, model, checked_at DESC
+		WITH RECURSIVE pairs AS (
+		    (SELECT monitor_id, model
+		     FROM channel_monitor_histories
+		     WHERE monitor_id = ANY($1)
+		     ORDER BY monitor_id, model
+		     LIMIT 1)
+		    UNION ALL
+		    SELECT n.monitor_id, n.model
+		    FROM pairs p
+		    CROSS JOIN LATERAL (
+		        SELECT h.monitor_id, h.model
+		        FROM channel_monitor_histories h
+		        WHERE h.monitor_id = ANY($1)
+		          AND (h.monitor_id, h.model) > (p.monitor_id, p.model)
+		        ORDER BY h.monitor_id, h.model
+		        LIMIT 1
+		    ) n
+		)
+		SELECT p.monitor_id, p.model, l.status, l.latency_ms, l.ping_latency_ms, l.checked_at, l.quota
+		FROM pairs p
+		CROSS JOIN LATERAL (
+		    SELECT status, latency_ms, ping_latency_ms, checked_at, quota
+		    FROM channel_monitor_histories h
+		    WHERE h.monitor_id = p.monitor_id AND h.model = p.model
+		    ORDER BY h.checked_at DESC
+		    LIMIT 1
+		) l
+		ORDER BY p.monitor_id, p.model
 	`
 	rows, err := r.db.QueryContext(ctx, q, pq.Array(ids))
 	if err != nil {
@@ -458,8 +483,9 @@ func (r *channelMonitorRepository) ListLatestForMonitorIDs(ctx context.Context, 
 
 // ListRecentHistoryForMonitors 为多个 monitor 批量取各自"指定模型"最近 N 条历史（按 checked_at DESC，最新在前）。
 // primaryModels[monitorID] 指定该监控要过滤的模型名；monitor 不在 primaryModels 中的记录不返回。
-// 通过 CTE + unnest(两个 int8/text 数组) 构造 (monitor_id, model) 白名单，
-// 再用 ROW_NUMBER() OVER (PARTITION BY monitor_id) 取各自前 N 条。
+// 通过 unnest(两个 int8/text 数组) 构造 (monitor_id, model) 白名单，
+// 再用 LATERAL + LIMIT 沿 (monitor_id, model, checked_at DESC) 索引各取前 N 条，
+// 不再把每个监控的全部历史读出来排序（生产上 31 万行、落盘排序）。
 //
 // 返回值：map[monitorID] -> []*ChannelMonitorHistoryEntry（不含 message，减少网络开销）。
 // 空 ids / 空 primaryModels 返回空 map，不报错。
@@ -477,25 +503,16 @@ func (r *channelMonitorRepository) ListRecentHistoryForMonitors(
 	perMonitorLimit = clampTimelineLimit(perMonitorLimit)
 
 	const q = `
-		WITH targets AS (
-		    SELECT unnest($1::bigint[]) AS monitor_id,
-		           unnest($2::text[])   AS model
-		),
-		ranked AS (
-		    SELECT h.monitor_id,
-		           h.status,
-		           h.latency_ms,
-		           h.ping_latency_ms,
-		           h.checked_at,
-		           ROW_NUMBER() OVER (PARTITION BY h.monitor_id ORDER BY h.checked_at DESC) AS rn
+		SELECT t.monitor_id, h.status, h.latency_ms, h.ping_latency_ms, h.checked_at
+		FROM unnest($1::bigint[], $2::text[]) AS t(monitor_id, model)
+		CROSS JOIN LATERAL (
+		    SELECT status, latency_ms, ping_latency_ms, checked_at
 		    FROM channel_monitor_histories h
-		    JOIN targets t
-		      ON t.monitor_id = h.monitor_id AND t.model = h.model
-		)
-		SELECT monitor_id, status, latency_ms, ping_latency_ms, checked_at
-		FROM ranked
-		WHERE rn <= $3
-		ORDER BY monitor_id, checked_at DESC
+		    WHERE h.monitor_id = t.monitor_id AND h.model = t.model
+		    ORDER BY h.checked_at DESC
+		    LIMIT $3
+		) h
+		ORDER BY t.monitor_id, h.checked_at DESC
 	`
 	rows, err := r.db.QueryContext(ctx, q, pq.Array(pairIDs), pq.Array(pairModels), perMonitorLimit)
 	if err != nil {
