@@ -392,6 +392,10 @@ func ProvideDashboardAggregationService(repo DashboardAggregationRepository, tim
 	svc.settingRepo = settingRepo
 	svc.SetLeaderLock(lockCache, db)
 	svc.Start()
+	// Fork: hourly per-key usage rollup for the user-facing usage stats.
+	if syncer, ok := repo.(UsageKeyRollupSyncer); ok {
+		StartUsageKeyRollupService(syncer, timingWheel, lockCache, db)
+	}
 	return svc
 }
 
