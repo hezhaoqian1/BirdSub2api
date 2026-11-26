@@ -71,13 +71,14 @@ type ChannelMonitorRunner struct {
 }
 
 type channelMonitorFailureState struct {
+	// consecutive 连续异常（降级或出错）的次数，封顶 channelMonitorAlertSampleLimit；正常后清零。
 	consecutive int
 	// alerted 这轮故障的告警已落定（本实例推送，或其他实例推送过）。
 	alerted bool
-	// synced 已确认库里没有这个监控未恢复的告警，检测成功时不必再查库。
+	// synced 已确认库里没有这个监控未恢复的告警，检测正常时不必再查库。
 	synced  bool
 	pending bool
-	// recent 这轮连续失败里最近 channelMonitorAlertThreshold 次检测，成功后清空。
+	// recent 这轮连续异常里最近 channelMonitorAlertSampleLimit 次检测，正常后清空。
 	recent []channelMonitorFailureSample
 }
 
@@ -107,7 +108,7 @@ func (t *scheduledMonitor) nextDelay() time.Duration {
 
 // NewChannelMonitorRunner 构造调度器。Start 在 wire 中调用一次。
 // settingService 用于在每次 fire 前读取功能开关；传 nil 时视为总是启用（兼容测试）。
-// alerts 用于连续失败/恢复推送（企业微信运营告警）；传 nil 时不推送。
+// alerts 用于出错 / 连续降级 / 恢复推送（企业微信运营告警）；传 nil 时不推送。
 // concurrency 用于推送时查这个监控还卡在网关哪个账号上；传 nil 时只查已落库的网关记录。
 //
 // pool 在构造时即建好：避免 Start 在 mu 内赋值、fire/Stop 在 mu 外读取的竞态隐患，
@@ -126,10 +127,10 @@ func NewChannelMonitorRunner(svc *ChannelMonitorService, settingService *Setting
 	return runner
 }
 
-// appendChannelMonitorFailureSample 追加一次失败，只保留最近 channelMonitorAlertThreshold 次。
+// appendChannelMonitorFailureSample 追加一次异常检测，只保留最近 channelMonitorAlertSampleLimit 次。
 func appendChannelMonitorFailureSample(recent []channelMonitorFailureSample, sample channelMonitorFailureSample) []channelMonitorFailureSample {
 	recent = append(recent, sample)
-	if extra := len(recent) - channelMonitorAlertThreshold; extra > 0 {
+	if extra := len(recent) - channelMonitorAlertSampleLimit; extra > 0 {
 		recent = append([]channelMonitorFailureSample(nil), recent[extra:]...)
 	}
 	return recent
@@ -398,7 +399,13 @@ func (r *ChannelMonitorRunner) handleCheckResults(_ context.Context, id int64, n
 		return
 	}
 	primary := results[0]
-	if primary.Status != MonitorStatusFailed && primary.Status != MonitorStatusError {
+	var threshold int
+	switch primary.Status {
+	case MonitorStatusFailed, MonitorStatusError:
+		threshold = 1
+	case MonitorStatusDegraded:
+		threshold = channelMonitorDegradedAlertThreshold
+	default:
 		r.handleCheckSuccess(id, name, primary)
 		return
 	}
@@ -409,16 +416,17 @@ func (r *ChannelMonitorRunner) handleCheckResults(_ context.Context, id int64, n
 		return
 	}
 	state := r.failureStates[id]
-	if state.consecutive < channelMonitorAlertThreshold {
+	if state.consecutive < channelMonitorAlertSampleLimit {
 		state.consecutive++
 	}
 	state.recent = appendChannelMonitorFailureSample(state.recent, channelMonitorFailureSample{
 		Status:    primary.Status,
 		Message:   primary.Message,
+		LatencyMs: primary.LatencyMs,
 		CheckedAt: primary.CheckedAt,
 	})
 	r.failureStates[id] = state
-	shouldNotify := state.consecutive >= channelMonitorAlertThreshold && !state.alerted && !state.pending && r.alertNotifier != nil
+	shouldNotify := state.consecutive >= threshold && !state.alerted && !state.pending && r.alertNotifier != nil
 	if shouldNotify {
 		state.pending = true
 		r.failureStates[id] = state
@@ -429,14 +437,14 @@ func (r *ChannelMonitorRunner) handleCheckResults(_ context.Context, id int64, n
 	}
 
 	alert := channelMonitorFailureAlert{
-		MonitorID:           id,
-		MonitorName:         name,
-		Model:               primary.Model,
-		Status:              primary.Status,
-		Message:             primary.Message,
-		CheckedAt:           primary.CheckedAt,
-		ConsecutiveFailures: state.consecutive,
-		Failures:            append([]channelMonitorFailureSample(nil), state.recent...),
+		MonitorID:   id,
+		MonitorName: name,
+		Model:       primary.Model,
+		Status:      primary.Status,
+		Message:     primary.Message,
+		CheckedAt:   primary.CheckedAt,
+		Consecutive: state.consecutive,
+		Failures:    append([]channelMonitorFailureSample(nil), state.recent...),
 	}
 	if _, ok := r.alertPool.TrySubmit(func() {
 		r.deliverFailureAlert(context.Background(), alert)
@@ -446,7 +454,7 @@ func (r *ChannelMonitorRunner) handleCheckResults(_ context.Context, id int64, n
 	}
 }
 
-// handleCheckSuccess 清零连续失败次数。本实例告警过，或启动后还没核对过库里的告警记录时，
+// handleCheckSuccess 主模型正常：清零连续异常次数。本实例告警过，或启动后还没核对过库里的告警记录时，
 // 交给 notifier 收尾：有未恢复的告警就推送恢复通知。
 func (r *ChannelMonitorRunner) handleCheckSuccess(id int64, name string, primary *CheckResult) {
 	r.failureMu.Lock()

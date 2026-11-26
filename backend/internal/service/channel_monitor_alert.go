@@ -5,31 +5,42 @@ import (
 	"time"
 )
 
-// 渠道监控主模型连续失败达到阈值时推送一次告警，恢复后再推送一条恢复通知。
+// 渠道监控主模型出错（failed / error）一次就推送告警；降级（degraded，探测成功但慢）
+// 连续 channelMonitorDegradedAlertThreshold 次才推送。一轮故障只推一次，主模型回到
+// 正常（operational）后再推送一条恢复通知；降级不算恢复。
 // 推送走安全告警的企业微信机器人（运营告警），实现见 security_alert_channel_monitor.go。
 
 const (
-	channelMonitorAlertThreshold    = 3
+	channelMonitorDegradedAlertThreshold = 3
+	// channelMonitorAlertSampleLimit 告警里最多带这轮最近几次异常检测。
+	channelMonitorAlertSampleLimit  = 3
 	channelMonitorAlertTimeout      = 12 * time.Second
 	channelMonitorAlertMessageRunes = 200
 )
 
 type channelMonitorFailureAlert struct {
-	MonitorID           int64
-	MonitorName         string
-	Model               string
-	Status              string
-	Message             string
-	CheckedAt           time.Time
-	ConsecutiveFailures int
-	// Failures 这轮连续失败里最近几次检测（按时间先后），推送时据此写原因、回查出错渠道。
+	MonitorID   int64
+	MonitorName string
+	Model       string
+	Status      string
+	Message     string
+	CheckedAt   time.Time
+	// Consecutive 这轮连续异常（降级或出错）的检测次数，封顶 channelMonitorAlertSampleLimit。
+	Consecutive int
+	// Failures 这轮连续异常里最近几次检测（按时间先后），推送时据此写原因、回查出错渠道。
 	Failures []channelMonitorFailureSample
 }
 
-// channelMonitorFailureSample 一次失败检测。CheckedAt 是检测发起的时间。
+// degradedOnly 触发这次告警的是降级（没有出错）。
+func (a channelMonitorFailureAlert) degradedOnly() bool {
+	return a.Status == MonitorStatusDegraded
+}
+
+// channelMonitorFailureSample 一次异常检测（降级或出错）。CheckedAt 是检测发起的时间。
 type channelMonitorFailureSample struct {
 	Status    string
 	Message   string
+	LatencyMs *int
 	CheckedAt time.Time
 }
 

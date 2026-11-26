@@ -426,36 +426,107 @@ func TestInFlight_AcquireReleaseSymmetric(t *testing.T) {
 	r.releaseInFlight(42)
 }
 
-func TestHandleCheckResults_AlertsOnceAfterThreeFailuresAndResetsOnRecovery(t *testing.T) {
+func TestHandleCheckResults_AlertsOnFirstErrorAndResetsOnRecovery(t *testing.T) {
 	notifier := &stubChannelMonitorAlertNotifier{sent: true}
 	r := newRunnerForTest(&stubMonitorSvc{})
 	r.alertNotifier = notifier
 	failed := []*CheckResult{{Model: "model-a", Status: MonitorStatusFailed, Message: "upstream unavailable", CheckedAt: time.Now()}}
 
 	r.handleCheckResults(context.Background(), 7, "channel-a", failed)
-	r.handleCheckResults(context.Background(), 7, "channel-a", failed)
-	if got := notifier.callCount(); got != 0 {
-		t.Fatalf("expected no alert before threshold, got %d", got)
-	}
-	r.handleCheckResults(context.Background(), 7, "channel-a", failed)
 	waitForNotifierCalls(t, notifier, 1)
+	waitForAlertIdle(t, r, 7)
 	r.handleCheckResults(context.Background(), 7, "channel-a", failed)
 	if got := notifier.callCount(); got != 1 {
 		t.Fatalf("expected one alert for the failure episode, got %d", got)
 	}
 
+	// 降级不算恢复：这轮故障还没结束。
+	r.handleCheckResults(context.Background(), 7, "channel-a", []*CheckResult{{Model: "model-a", Status: MonitorStatusDegraded, Message: "slow response: 9000ms"}})
 	waitForAlertIdle(t, r, 7)
-	r.handleCheckResults(context.Background(), 7, "channel-a", []*CheckResult{{Model: "model-a", Status: MonitorStatusDegraded}})
+	if got := notifier.recoveryCount(); got != 0 {
+		t.Fatalf("expected no recovery while degraded, got %d", got)
+	}
+	if got := notifier.callCount(); got != 1 {
+		t.Fatalf("expected degraded checks inside an alerted episode to stay quiet, got %d", got)
+	}
+
+	r.handleCheckResults(context.Background(), 7, "channel-a", []*CheckResult{{Model: "model-a", Status: MonitorStatusOperational}})
 	waitForAlertIdle(t, r, 7)
 	if got := notifier.recoveryCount(); got != 1 {
 		t.Fatalf("expected one recovery notice after the alerted episode, got %d", got)
 	}
-	for i := 0; i < channelMonitorAlertThreshold; i++ {
-		r.handleCheckResults(context.Background(), 7, "channel-a", failed)
-	}
+	r.handleCheckResults(context.Background(), 7, "channel-a", failed)
 	waitForNotifierCalls(t, notifier, 2)
 	if got := notifier.callCount(); got != 2 {
-		t.Fatalf("expected a new alert after recovery and another failure episode, got %d", got)
+		t.Fatalf("expected a new alert after recovery and another failure, got %d", got)
+	}
+}
+
+func TestHandleCheckResults_AlertsAfterThreeConsecutiveDegraded(t *testing.T) {
+	notifier := &stubChannelMonitorAlertNotifier{sent: true}
+	r := newRunnerForTest(&stubMonitorSvc{})
+	r.alertNotifier = notifier
+	latency := 9685
+	degraded := []*CheckResult{{Model: "gpt", Status: MonitorStatusDegraded, Message: "slow response: 9685ms", LatencyMs: &latency}}
+	ok := []*CheckResult{{Model: "gpt", Status: MonitorStatusOperational}}
+
+	// 先核对一次启动前的告警记录，后面的「正常」不再查库。
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", ok)
+	waitForAlertIdle(t, r, 21)
+	syncs := notifier.recoveryCount()
+
+	// 两次降级后回到正常：连续次数清零，不告警。
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", ok)
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	waitForAlertIdle(t, r, 21)
+	if got := notifier.callCount(); got != 0 {
+		t.Fatalf("expected no alert before three consecutive degraded checks, got %d", got)
+	}
+	if got := notifier.recoveryCount(); got != syncs {
+		t.Fatalf("expected no recovery for an unalerted blip, got %d", got-syncs)
+	}
+
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	waitForNotifierCalls(t, notifier, 1)
+	waitForAlertIdle(t, r, 21)
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", degraded)
+	waitForAlertIdle(t, r, 21)
+	if got := notifier.callCount(); got != 1 {
+		t.Fatalf("expected a single slow alert per episode, got %d", got)
+	}
+	notifier.mu.Lock()
+	alert := notifier.alerts[0]
+	notifier.mu.Unlock()
+	if alert.Status != MonitorStatusDegraded || alert.Consecutive != channelMonitorDegradedAlertThreshold || len(alert.Failures) != channelMonitorDegradedAlertThreshold {
+		t.Fatalf("unexpected slow alert payload: %+v", alert)
+	}
+	if alert.Failures[0].LatencyMs == nil || *alert.Failures[0].LatencyMs != latency {
+		t.Fatalf("expected sample latency kept, got %+v", alert.Failures[0])
+	}
+
+	r.handleCheckResults(context.Background(), 21, "gpt-slow", ok)
+	waitForAlertIdle(t, r, 21)
+	if got := notifier.recoveryCount(); got != syncs+1 {
+		t.Fatalf("expected one recovery after the slow episode, got %d", got-syncs)
+	}
+}
+
+func TestHandleCheckResults_ErrorAfterDegradedAlertsImmediately(t *testing.T) {
+	notifier := &stubChannelMonitorAlertNotifier{sent: true}
+	r := newRunnerForTest(&stubMonitorSvc{})
+	r.alertNotifier = notifier
+
+	r.handleCheckResults(context.Background(), 22, "mixed", []*CheckResult{{Status: MonitorStatusDegraded, Message: "slow response: 7000ms"}})
+	r.handleCheckResults(context.Background(), 22, "mixed", []*CheckResult{{Status: MonitorStatusError, Message: "upstream HTTP 502"}})
+	waitForNotifierCalls(t, notifier, 1)
+	notifier.mu.Lock()
+	alert := notifier.alerts[0]
+	notifier.mu.Unlock()
+	if alert.Status != MonitorStatusError || alert.Consecutive != 2 || len(alert.Failures) != 2 {
+		t.Fatalf("expected the error alert to carry the preceding degraded check, got %+v", alert)
 	}
 }
 
@@ -465,12 +536,11 @@ func TestHandleCheckResults_RetriesAlertAfterDeliveryFailure(t *testing.T) {
 	r.alertNotifier = notifier
 	failed := []*CheckResult{{Model: "model-a", Status: MonitorStatusError}}
 
-	for i := 0; i < channelMonitorAlertThreshold; i++ {
-		r.handleCheckResults(context.Background(), 8, "channel-b", failed)
-	}
+	r.handleCheckResults(context.Background(), 8, "channel-b", failed)
 	waitForNotifierCalls(t, notifier, 1)
+	waitForAlertIdle(t, r, 8)
 	if got := notifier.callCount(); got != 1 {
-		t.Fatalf("expected first delivery attempt at threshold, got %d", got)
+		t.Fatalf("expected first delivery attempt on the first error, got %d", got)
 	}
 	notifier.mu.Lock()
 	notifier.err = nil
@@ -478,6 +548,7 @@ func TestHandleCheckResults_RetriesAlertAfterDeliveryFailure(t *testing.T) {
 	notifier.mu.Unlock()
 	r.handleCheckResults(context.Background(), 8, "channel-b", failed)
 	waitForNotifierCalls(t, notifier, 2)
+	waitForAlertIdle(t, r, 8)
 	r.handleCheckResults(context.Background(), 8, "channel-b", failed)
 	if got := notifier.callCount(); got != 2 {
 		t.Fatalf("expected one retry followed by suppression, got %d calls", got)
@@ -490,10 +561,9 @@ func TestHandleCheckResults_RetriesWhenNotifierSkipsAndUsesOnlyPrimaryResult(t *
 	r.alertNotifier = notifier
 	failed := []*CheckResult{{Status: MonitorStatusFailed}}
 
-	for i := 0; i < channelMonitorAlertThreshold; i++ {
-		r.handleCheckResults(context.Background(), 9, "channel-primary", failed)
-	}
+	r.handleCheckResults(context.Background(), 9, "channel-primary", failed)
 	waitForNotifierCalls(t, notifier, 1)
+	waitForAlertIdle(t, r, 9)
 	r.handleCheckResults(context.Background(), 9, "channel-primary", failed)
 	waitForNotifierCalls(t, notifier, 2)
 	if got := notifier.callCount(); got != 2 {
@@ -517,13 +587,13 @@ func TestHandleCheckResults_RetriesWhenNotifierSkipsAndUsesOnlyPrimaryResult(t *
 func TestHandleCheckResults_SuppressesWhenNotifierIsNil(t *testing.T) {
 	r := newRunnerForTest(&stubMonitorSvc{})
 	failed := []*CheckResult{{Status: MonitorStatusFailed}}
-	for i := 0; i < channelMonitorAlertThreshold; i++ {
+	for i := 0; i < channelMonitorAlertSampleLimit+1; i++ {
 		r.handleCheckResults(context.Background(), 11, "channel-no-notifier", failed)
 	}
 	r.failureMu.Lock()
 	state := r.failureStates[11]
 	r.failureMu.Unlock()
-	if state.consecutive != channelMonitorAlertThreshold || state.alerted {
+	if state.consecutive != channelMonitorAlertSampleLimit || len(state.recent) != channelMonitorAlertSampleLimit || state.alerted {
 		t.Fatalf("unexpected state with nil notifier: %+v", state)
 	}
 }
@@ -550,8 +620,8 @@ func TestHandleCheckResults_SyncsAlertStateOnceAfterStart(t *testing.T) {
 		t.Fatalf("unexpected recovery payload: %+v", first)
 	}
 
-	// 失败次数没到阈值就恢复：不需要再查库。
-	r.handleCheckResults(context.Background(), 13, "channel-d", []*CheckResult{{Status: MonitorStatusFailed}})
+	// 降级次数没到阈值就恢复：不需要再查库。
+	r.handleCheckResults(context.Background(), 13, "channel-d", []*CheckResult{{Status: MonitorStatusDegraded}})
 	r.handleCheckResults(context.Background(), 13, "channel-d", ok)
 	waitForAlertIdle(t, r, 13)
 	if got := notifier.recoveryCount(); got != 1 {
@@ -566,9 +636,7 @@ func TestHandleCheckResults_RetriesRecoveryUntilHandled(t *testing.T) {
 	failed := []*CheckResult{{Status: MonitorStatusError}}
 	ok := []*CheckResult{{Status: MonitorStatusOperational}}
 
-	for i := 0; i < channelMonitorAlertThreshold; i++ {
-		r.handleCheckResults(context.Background(), 14, "channel-e", failed)
-	}
+	r.handleCheckResults(context.Background(), 14, "channel-e", failed)
 	waitForNotifierCalls(t, notifier, 1)
 	waitForAlertIdle(t, r, 14)
 
@@ -611,7 +679,7 @@ func TestUnscheduleForgetsAlertState(t *testing.T) {
 
 func TestStopClearsChannelMonitorFailureState(t *testing.T) {
 	r := newRunnerForTest(&stubMonitorSvc{})
-	r.failureStates[12] = channelMonitorFailureState{consecutive: channelMonitorAlertThreshold}
+	r.failureStates[12] = channelMonitorFailureState{consecutive: channelMonitorAlertSampleLimit}
 	r.Stop()
 	r.failureMu.Lock()
 	defer r.failureMu.Unlock()
@@ -630,9 +698,6 @@ func TestHandleCheckResults_DoesNotRestoreFailureStateAfterUnschedule(t *testing
 	r.alertNotifier = notifier
 	failed := []*CheckResult{{Model: "model-a", Status: MonitorStatusFailed}}
 
-	for i := 1; i < channelMonitorAlertThreshold; i++ {
-		r.handleCheckResults(context.Background(), 42, "channel-c", failed)
-	}
 	r.handleCheckResults(context.Background(), 42, "channel-c", failed)
 	<-notifier.started
 	r.Unschedule(42)
