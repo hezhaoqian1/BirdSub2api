@@ -739,11 +739,21 @@ func (r *userRepository) GetLatestUsedAtByUserIDs(ctx context.Context, userIDs [
 		return nil, fmt.Errorf("sql executor is not configured")
 	}
 
+	// One backward index probe per user on idx_usage_logs_user_created.
+	// MAX(...) GROUP BY user_id over "user_id = ANY($1)" cannot use the
+	// min/max shortcut: Postgres reads every index entry of every listed
+	// user, which took 7–25s on pages holding users with millions of rows.
+	// Users without usage produce no row, same as before.
 	const query = `
-		SELECT user_id, MAX(created_at) AS last_used_at
-		FROM usage_logs
-		WHERE user_id = ANY($1)
-		GROUP BY user_id
+		SELECT u.user_id, l.created_at AS last_used_at
+		FROM unnest($1::bigint[]) AS u(user_id)
+		CROSS JOIN LATERAL (
+			SELECT created_at
+			FROM usage_logs
+			WHERE user_id = u.user_id
+			ORDER BY created_at DESC
+			LIMIT 1
+		) l
 	`
 
 	rows, err := r.sql.QueryContext(ctx, query, pq.Array(userIDs))
