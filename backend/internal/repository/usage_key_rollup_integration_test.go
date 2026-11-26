@@ -24,6 +24,22 @@ func TestUsageKeyRollupMatchesRawUsageLogs(t *testing.T) {
 	key1 := mustCreateApiKey(t, integrationEntClient, &service.APIKey{UserID: user.ID, Key: fmt.Sprintf("sk-rollup-a-%d", suffix)})
 	key2 := mustCreateApiKey(t, integrationEntClient, &service.APIKey{UserID: user.ID, Key: fmt.Sprintf("sk-rollup-b-%d", suffix)})
 
+	// These rows are committed to the shared integration DB, and other suites
+	// assert absolute usage counts for "today", so remove everything this test
+	// created. Order matters: deleting usage_logs marks dirty hours, which the
+	// rollup reset then clears.
+	t.Cleanup(func() {
+		cleanupCtx := context.Background()
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_logs WHERE user_id = $1`, user.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `UPDATE usage_key_rollup_state SET closed_before = NULL WHERE id = 1`)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_key_hourly_rollups`)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_key_rollup_dirty_hours`)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM api_keys WHERE user_id = $1`, user.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM users WHERE id = $1`, user.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM accounts WHERE id = $1`, account.ID)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM groups WHERE id = $1`, group.ID)
+	})
+
 	now := time.Now().UTC()
 	base := floorUsageKeyRollupHour(now).Add(-6 * time.Hour)
 	type row struct {
@@ -58,14 +74,9 @@ func TestUsageKeyRollupMatchesRawUsageLogs(t *testing.T) {
 		ids = append(ids, id)
 	}
 
-	// Start the rollup just before the test rows; restore the shared state after.
+	// Start the rollup just before the test rows.
 	_, err := integrationDB.ExecContext(ctx, `UPDATE usage_key_rollup_state SET closed_before = $1 WHERE id = 1`, base)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, _ = integrationDB.ExecContext(context.Background(), `UPDATE usage_key_rollup_state SET closed_before = NULL WHERE id = 1`)
-		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_key_hourly_rollups`)
-		_, _ = integrationDB.ExecContext(context.Background(), `DELETE FROM usage_key_rollup_dirty_hours`)
-	})
 
 	agg := newDashboardAggregationRepositoryWithSQL(integrationDB)
 	res, err := agg.SyncUsageKeyRollups(ctx, time.Minute)
