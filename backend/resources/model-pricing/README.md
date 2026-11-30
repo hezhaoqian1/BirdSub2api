@@ -46,9 +46,12 @@ Gemini 3.7 is retained only as a billing compatibility entry: Google deprecated
 it and automatically routes its API requests to 3.8. It is not added to the
 recommended API model presets.
 These use USD rates, independently of the Kimi/DeepSeek credit convention above.
-Argon's introductory rates end on 2026-11-30 and double on 2026-12-01; the Flash
+Argon's and Carbon's introductory rates end on 2026-11-30 and double on
+2026-12-01. Billing applies that switch itself at the request's pricing time
+(`applyGemini4ArgonCarbonSchedule`, 2026-12-01 00:00 Pacific = 08:00 UTC), so the
+catalog and fallback cards here keep the promotional $2/$10/$0.10. The Flash
 promotional rates double on 2027-01-01. Refresh both the bundled catalog and
-hard-coded billing fallbacks at those dates if remote pricing is unavailable.
+hard-coded billing fallbacks at that date if remote pricing is unavailable.
 
 Argon supports implicit cache reads, not explicit cache creation. Its 1M-token
 shared context is not a single GenerateContent response limit: the client preset

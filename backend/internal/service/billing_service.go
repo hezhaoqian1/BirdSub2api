@@ -555,6 +555,8 @@ func (s *BillingService) initFallbackPricing() {
 	// $4/$20/$0.20 from 2026-12-01). One rate covers every prompt length.
 	// Antigravity's -high/-low/-medium aliases are matched below so unavailable
 	// remote pricing never records token-bearing requests at $0.
+	// The 12-01 doubling is applied by applyGemini4ArgonCarbonSchedule at the
+	// request's pricing time, so this card keeps the promotional rate.
 	s.fallbackPrices["gemini-4-argon"] = &ModelPricing{
 		InputPricePerToken:     2e-6,
 		OutputPricePerToken:    10e-6,
@@ -564,7 +566,8 @@ func (s *BillingService) initFallbackPricing() {
 
 	// Gemini 4 Carbon: introductory Google AI rates through 2026-11-30.
 	// From 2026-12-01 the published $2/$10/$0.10 per MTok rates double
-	// to $4/$20/$0.20. Only implicit caching is supported (no storage fee).
+	// to $4/$20/$0.20 (applied by applyGemini4ArgonCarbonSchedule at the request's
+	// pricing time). Only implicit caching is supported (no storage fee).
 	s.fallbackPrices["gemini-4-carbon"] = &ModelPricing{
 		InputPricePerToken:             2e-6,
 		OutputPricePerToken:            10e-6,
@@ -1992,6 +1995,10 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 				cloned.CacheReadPricePerToken = card.CacheReadPricePerToken
 			}
 			return &cloned
+		}
+		// Gemini 4 Argon / Carbon 优惠价 2026-12-01 起翻倍，按计费时点取价。
+		if gemini4ArgonCarbonModel(model) != "" {
+			return applyGemini4ArgonCarbonSchedule(pricing, pricingAt)
 		}
 	}
 	// Claude Haiku 5.5：远端价格表可能只有基础档价格而缺少 >100K 长上下文档，

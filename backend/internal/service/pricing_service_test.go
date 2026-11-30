@@ -840,8 +840,8 @@ func TestBillingService_Gemini4ArgonFallbacksAreBillable(t *testing.T) {
 		{"publishers/google/models/gemini-4-argon-cyber-permissive", 4, 20, 0.2},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
-			cost, err := svc.CalculateCost(tc.model, tokens, 1)
-			require.NoError(t, err)
+			// Promotional rate for Argon; Cyber Permissive never had it (see gemini4_promo_pricing_test.go).
+			cost := gemini4CostAt(t, svc, tc.model, tokens, 1, "", gemini4BeforePromoEnd)
 			require.InDelta(t, tc.input, cost.InputCost, 1e-12)
 			require.InDelta(t, tc.output, cost.OutputCost, 1e-12)
 			require.InDelta(t, tc.read, cost.CacheReadCost, 1e-12)
