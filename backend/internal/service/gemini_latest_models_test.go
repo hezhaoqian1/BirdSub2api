@@ -42,10 +42,10 @@ func TestGeminiLatestModelsPricing(t *testing.T) {
 			t.Run(tc.model+"/"+source.name, func(t *testing.T) {
 				billing := NewBillingService(&config.Config{}, source.pricing)
 				for _, prefix := range []string{"", "models/", "publishers/google/models/"} {
-					cost, err := billing.CalculateCost(prefix+tc.model, UsageTokens{
+					// Fixed instant: Argon's promotional rate ends 2026-12-01 (gemini4_promo_pricing_test.go).
+					cost := gemini4CostAt(t, billing, prefix+tc.model, UsageTokens{
 						InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
-					}, 0.5)
-					require.NoError(t, err)
+					}, 0.5, "", gemini4BeforePromoEnd)
 					require.InDelta(t, tc.input, cost.InputCost, 1e-12)
 					require.InDelta(t, tc.output, cost.OutputCost, 1e-12)
 					require.InDelta(t, tc.cache, cost.CacheReadCost, 1e-12)
