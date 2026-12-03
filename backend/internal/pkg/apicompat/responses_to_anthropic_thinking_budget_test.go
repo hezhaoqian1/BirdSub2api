@@ -7,6 +7,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// thinkingBudgetTestModel keeps the 8192 converted default. Fork: the 128K
+// families (claude-opus-4-6 in upstream's matrix) default to their output
+// ceiling instead, covered by TestResponsesToAnthropicRequestLongOutputDefaultCoversThinkingBudget.
+const thinkingBudgetTestModel = "claude-sonnet-4-5"
+
 // #6569: Anthropic rejects thinking.budget_tokens >= max_tokens. The matrix
 // mirrors the reported probes on claude-opus-4-6, where every effort above
 // medium returned 400 without max_output_tokens (Codex never sends it).
@@ -33,7 +38,7 @@ func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
-				Model:           "claude-opus-4-6",
+				Model:           thinkingBudgetTestModel,
 				Input:           json.RawMessage(`"hi"`),
 				MaxOutputTokens: tt.maxOutput,
 				Reasoning:       &ResponsesReasoning{Effort: tt.effort},
@@ -51,16 +56,34 @@ func TestResponsesToAnthropicRequestKeepsMaxTokensAboveThinkingBudget(t *testing
 
 func TestResponsesToAnthropicRequestLeavesMaxTokensWithoutEnabledThinking(t *testing.T) {
 	low, err := ResponsesToAnthropicRequest(&ResponsesRequest{
-		Model: "claude-opus-4-6", Input: json.RawMessage(`"hi"`), Reasoning: &ResponsesReasoning{Effort: "low"},
+		Model: thinkingBudgetTestModel, Input: json.RawMessage(`"hi"`), Reasoning: &ResponsesReasoning{Effort: "low"},
 	})
 	require.NoError(t, err)
 	require.Nil(t, low.Thinking)
 	require.Equal(t, 8192, low.MaxTokens)
 
-	noReasoning, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: "claude-opus-4-6", Input: json.RawMessage(`"hi"`)})
+	noReasoning, err := ResponsesToAnthropicRequest(&ResponsesRequest{Model: thinkingBudgetTestModel, Input: json.RawMessage(`"hi"`)})
 	require.NoError(t, err)
 	require.Nil(t, noReasoning.Thinking)
 	require.Equal(t, 8192, noReasoning.MaxTokens)
+}
+
+// Fork: without max_output_tokens the 128K families already sit above every
+// effort's thinking budget, so the default is left at the ceiling.
+func TestResponsesToAnthropicRequestLongOutputDefaultCoversThinkingBudget(t *testing.T) {
+	for _, effort := range []string{"medium", "high", "xhigh", "max"} {
+		t.Run(effort, func(t *testing.T) {
+			out, err := ResponsesToAnthropicRequest(&ResponsesRequest{
+				Model:     "claude-opus-4-6",
+				Input:     json.RawMessage(`"hi"`),
+				Reasoning: &ResponsesReasoning{Effort: effort},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, out.Thinking)
+			require.Equal(t, 128000, out.MaxTokens)
+			require.Greater(t, out.MaxTokens, out.Thinking.BudgetTokens)
+		})
+	}
 }
 
 func TestEnsureMaxTokensAboveThinkingBudgetIgnoresNonEnabledThinking(t *testing.T) {
