@@ -915,6 +915,7 @@ func TestPricingService_Gemini4CarbonHydrogenThinkingTiersUseBasePricing(t *test
 }
 
 // 回归：2026-11-15 起线上 gemini-4-hydrogen / gemini-4-carbon 无价卡，全部按 $0 计费。
+// Carbon rows use the list price in force since 2026-12-01 08:00 UTC (promo ended; see gemini4_promo_pricing.go).
 func TestBillingService_Gemini4CarbonHydrogenFallbacksAreBillable(t *testing.T) {
 	svc := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
@@ -923,10 +924,10 @@ func TestBillingService_Gemini4CarbonHydrogenFallbacksAreBillable(t *testing.T) 
 		model               string
 		input, output, read float64
 	}{
-		{"gemini-4-carbon", 2, 10, 0.1},
-		{"gemini-4-carbon-high", 2, 10, 0.1},
-		{"models/gemini-4-carbon", 2, 10, 0.1},
-		{"publishers/google/models/gemini-4-carbon", 2, 10, 0.1},
+		{"gemini-4-carbon", 4, 20, 0.2},
+		{"gemini-4-carbon-high", 4, 20, 0.2},
+		{"models/gemini-4-carbon", 4, 20, 0.2},
+		{"publishers/google/models/gemini-4-carbon", 4, 20, 0.2},
 		{"gemini-4-hydrogen", 1.5, 7.5, 0.075},
 		{"gemini-4-hydrogen-high", 1.5, 7.5, 0.075},
 		{"gemini-4-hydrogen-low", 1.5, 7.5, 0.075},
@@ -953,7 +954,7 @@ func TestBillingService_Gemini4CarbonHydrogenFallbackPriorityTier(t *testing.T) 
 	}{
 		{"gemini-4-hydrogen", 2.7, 13.5, 0.135},
 		{"projects/p/locations/global/publishers/google/models/gemini-4-hydrogen", 2.7, 13.5, 0.135},
-		{"gemini-4-carbon", 3.6, 18, 0.18},
+		{"gemini-4-carbon", 7.2, 36, 0.36},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
 			cost, err := svc.CalculateCostWithServiceTier(tc.model, tokens, 1, "priority")
