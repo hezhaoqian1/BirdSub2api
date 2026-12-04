@@ -426,6 +426,8 @@ func TestCompositeTargetPlatformMiddlewareAdaptsThinkingToRewrittenModel(t *test
 		upstreamModel string
 		thinking      string
 		wantThinking  string
+		// wantExtra 为期望体里跟在 thinking 之后、messages 之前的片段（含前导逗号）。
+		wantExtra string
 	}{
 		{
 			name:          "enabled becomes adaptive on opus 5.5",
@@ -435,11 +437,12 @@ func TestCompositeTargetPlatformMiddlewareAdaptsThinkingToRewrittenModel(t *test
 			wantThinking:  `{"type":"adaptive"}`,
 		},
 		{
-			name:          "disabled becomes between_tools on sonnet 5.5",
+			name:          "disabled becomes between_tools low on sonnet 5.5",
 			publicModel:   "claude-sonnet-5",
 			upstreamModel: "claude-sonnet-5-5",
 			thinking:      `{"type":"disabled"}`,
 			wantThinking:  `{"type":"between_tools"}`,
+			wantExtra:     `,"output_config":{"effort":"low"}`,
 		},
 		{
 			name:          "model not rewritten keeps enabled",
@@ -479,7 +482,7 @@ func TestCompositeTargetPlatformMiddlewareAdaptsThinkingToRewrittenModel(t *test
 				body, err := io.ReadAll(c.Request.Body)
 				require.NoError(t, err)
 				require.JSONEq(t,
-					`{"model":"`+tc.upstreamModel+`","max_tokens":64,"thinking":`+tc.wantThinking+`,"messages":[]}`,
+					`{"model":"`+tc.upstreamModel+`","max_tokens":64,"thinking":`+tc.wantThinking+tc.wantExtra+`,"messages":[]}`,
 					string(body))
 				c.Status(http.StatusNoContent)
 			})
