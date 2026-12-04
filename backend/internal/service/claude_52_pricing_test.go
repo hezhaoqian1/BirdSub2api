@@ -61,10 +61,12 @@ func TestClaude52FastTierEligibility(t *testing.T) {
 func TestClaude52RequestValidationAndCatalog(t *testing.T) {
 	for _, model := range []string{"claude-fable-5-2", "claude-mythos-5-2"} {
 		require.True(t, isClaude55SignedThinkingModel(model))
-		for _, body := range []string{`{}`, `{"thinking":{"type":"adaptive"}}`, `{"temperature":1}`, `{"top_p":0.99}`} {
+		// disabled passes validation and is degraded to adaptive+low later by
+		// adaptThinkingToClaude55 (see claude55_disabled_thinking_test.go).
+		for _, body := range []string{`{}`, `{"thinking":{"type":"adaptive"}}`, `{"thinking":{"type":"disabled"}}`, `{"temperature":1}`, `{"top_p":0.99}`} {
 			require.NoError(t, validateClaude55Request([]byte(body), model))
 		}
-		for _, body := range []string{`{"thinking":{"type":"enabled","budget_tokens":1024}}`, `{"thinking":{"type":"disabled"}}`, `{"thinking":{"type":"between_tools"}}`, `{"tool_choice":{"type":"any"}}`, `{"temperature":0.5}`, `{"top_p":1}`, `{"top_k":40}`, `{"temperature":1,"top_p":0.99}`} {
+		for _, body := range []string{`{"thinking":{"type":"enabled","budget_tokens":1024}}`, `{"thinking":{"type":"between_tools"}}`, `{"tool_choice":{"type":"any"}}`, `{"temperature":0.5}`, `{"top_p":1}`, `{"top_k":40}`, `{"temperature":1,"top_p":0.99}`} {
 			require.Error(t, validateClaude55Request([]byte(body), model), body)
 		}
 		descriptor := newConfiguredCodexModelDescriptor(model)

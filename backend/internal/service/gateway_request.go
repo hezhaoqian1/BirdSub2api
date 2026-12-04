@@ -754,18 +754,16 @@ func validateClaude55Request(body []byte, model string) error {
 	isClaude52 := claude.IsFable52(model) || claude.IsMythos52(model)
 	thinkingType := gjson.GetBytes(body, "thinking.type").String()
 	switch thinkingType {
-	case "disabled", "enabled":
+	case "disabled":
+		// 5.5 models other than Haiku 5.5 cannot switch thinking off. Instead of
+		// rejecting the request, adaptThinkingToClaude55 degrades it to the
+		// lightest accepted mode (adaptive / between_tools + low effort) before
+		// forwarding, so a client "disable thinking" request still succeeds.
+		break
+	case "enabled":
 		if isHaiku55 {
-			// haiku-5-5：enabled 一律 400（用 adaptive）；disabled 仅 high 及以下
-			// 可用，xhigh/max 上 400。见官方 migration guide。
-			if thinkingType == "enabled" {
-				return fmt.Errorf("claude-haiku-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort")
-			}
-			switch gjson.GetBytes(body, "output_config.effort").String() {
-			case "xhigh", "max":
-				return fmt.Errorf("claude-haiku-5-5 thinking.type=disabled supports only low, medium or high effort")
-			}
-			break
+			// haiku-5-5：enabled 一律 400（用 adaptive）。见官方 migration guide。
+			return fmt.Errorf("claude-haiku-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort")
 		}
 		if isSonnet55 {
 			return fmt.Errorf("claude-sonnet-5-5 requires adaptive thinking or thinking.type=between_tools; omit thinking or use one of those modes")
@@ -830,18 +828,17 @@ func validateClaude55Request(body []byte, model string) error {
 // disabled at effort high or below. Manual budgets, between_tools and any
 // non-default sampling parameter are rejected upstream.
 func validateHaiku55Request(body []byte) error {
-	switch gjson.GetBytes(body, "thinking.type").String() {
+	thinkingType := gjson.GetBytes(body, "thinking.type").String()
+	switch thinkingType {
 	case "enabled":
 		return fmt.Errorf("claude-haiku-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort")
 	case "between_tools":
 		return fmt.Errorf("claude-haiku-5-5 requires adaptive thinking; thinking.type=between_tools is unsupported (use thinking.type=disabled at high effort or below)")
 	case "disabled":
-		effort := gjson.GetBytes(body, "output_config.effort").String()
-		if effort == "xhigh" || effort == "max" {
-			return fmt.Errorf("claude-haiku-5-5 thinking.type=disabled supports only low, medium or high effort")
-		}
+		// Haiku 5.5 accepts disabled at low/medium/high. adaptThinkingToClaude55
+		// clamps xhigh/max to high and drops budget_tokens before forwarding.
 	}
-	if gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
+	if thinkingType != "disabled" && gjson.GetBytes(body, "thinking.budget_tokens").Exists() {
 		return fmt.Errorf("claude-haiku-5-5 does not support thinking.budget_tokens; use output_config.effort")
 	}
 	temperature := gjson.GetBytes(body, "temperature")
