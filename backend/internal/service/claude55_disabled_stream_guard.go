@@ -213,13 +213,21 @@ func anthropicSSEHasVisibleOutput(data string) bool {
 	switch gjson.Get(data, "type").String() {
 	case "content_block_start":
 		switch gjson.Get(data, "content_block.type").String() {
-		case "text", "tool_use", "server_tool_use", "web_search_tool_result":
+		case "tool_use", "server_tool_use", "web_search_tool_result":
+			// 工具块本身就是可见输出，参数稍后通过 input_json_delta 到达。
 			return true
+		case "text":
+			// 上游经常先发一个 text 为空的 content_block_start 再输出正文；
+			// 空块提交守卫会让"只思考不产出"的流把空响应透传给客户。
+			return gjson.Get(data, "content_block.text").String() != ""
 		}
-		return gjson.Get(data, "content_block.text").String() != ""
+		return false
 	case "content_block_delta":
 		switch gjson.Get(data, "delta.type").String() {
-		case "text_delta", "input_json_delta":
+		case "text_delta":
+			// 空 delta 同样不应提交：正文以第一个非空文本为准。
+			return gjson.Get(data, "delta.text").String() != ""
+		case "input_json_delta":
 			return true
 		}
 	}

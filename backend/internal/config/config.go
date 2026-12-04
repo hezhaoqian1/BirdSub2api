@@ -1064,9 +1064,11 @@ type GatewayConfig struct {
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`
 	// OpenAIFirstOutputTimeoutSeconds: native HTTP Responses 首个语义输出超时（秒），0表示禁用。
 	OpenAIFirstOutputTimeoutSeconds int `mapstructure:"openai_first_output_timeout_seconds"`
-	// ClaudeDisabledThinkingExcludeAccountIDs: 客户端显式 thinking.type=disabled 时
-	// 优先避开的账号 ID（逗号分隔）。Claude 5.5 会把 disabled 降级为 adaptive+low，
-	// 但部分透传渠道并不认 effort，会用满思考预算而不产出正文，这类账号列在这里。
+	// ClaudeDisabledThinkingExcludeAccountIDs: Claude 5.5 且 effort 低于 high
+	// （显式 low/medium、thinking.type=disabled、或未传 effort 即默认 medium）时
+	// 优先避开的账号 ID（逗号分隔）。部分透传渠道不认 effort，low/medium/不带
+	// effort 输出完全一样，这类账号列在这里；high/xhigh/max 不受影响，
+	// 全池都被排除时仍会回退到这些账号兜底。
 	ClaudeDisabledThinkingExcludeAccountIDs string `mapstructure:"claude_disabled_thinking_exclude_account_ids"`
 	// ClaudeDisabledThinkingFirstTextTimeoutSeconds: 降级请求等待首个正文输出的超时（秒）。
 	// 超时前没有任何 text/tool_use 内容时切换账号重试；<=0 时使用默认 60 秒。

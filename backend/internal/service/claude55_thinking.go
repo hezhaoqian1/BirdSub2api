@@ -13,15 +13,18 @@ import (
 // budget_tokens, and on Sonnet 5.5 disabled becomes between_tools.
 //
 // The 5.5 family (except Haiku 5.5) cannot switch thinking off. When a client
-// explicitly asks for disabled we keep the request alive by degrading it to the
-// lightest accepted mode and effort, instead of returning a 400:
-//   - opus-5-5 / fable-5-2 / mythos-5-2: adaptive + low effort
-//   - sonnet-5-5: between_tools + low effort
+// explicitly asks for disabled we keep the request alive by degrading it to an
+// accepted mode, instead of returning a 400:
+//   - opus-5-5 / fable-5-2 / mythos-5-2: adaptive + medium effort
+//   - sonnet-5-5: between_tools + medium effort
 //   - haiku-5-5: disabled is legal at low/medium/high, so it is kept; effort
 //     above high is clamped to high.
 //
-// An explicitly requested effort is always preserved; the low default only
-// fills a missing output_config.effort. Other modes are left for
+// medium is the effort the official API applies when no output_config.effort
+// is supplied, so a degraded "disable thinking" request behaves like a plain
+// request on other channels instead of being silently cheaper and shallower.
+// An explicitly requested effort is always preserved; the default only fills a
+// missing output_config.effort. Other modes are left for
 // validateClaude55Request to judge.
 func adaptThinkingToClaude55(body []byte, model string) []byte {
 	if !isClaude55SignedThinkingModel(model) {
@@ -42,25 +45,26 @@ func adaptThinkingToClaude55(body []byte, model string) []byte {
 			body, _ = sjson.SetBytes(body, "thinking.type", "between_tools")
 			body, _ = sjson.DeleteBytes(body, "thinking.budget_tokens")
 			body, _ = sjson.DeleteBytes(body, "thinking.display")
-			body = ensureClaude55LowEffort(body)
+			body = ensureClaude55DefaultEffort(body)
 			if isHighOrAboveEffort(gjson.GetBytes(body, "output_config.effort").String()) {
 				body, _ = sjson.SetBytes(body, "output_config.effort", "high")
 			}
 		default:
 			body, _ = sjson.SetBytes(body, "thinking.type", "adaptive")
 			body, _ = sjson.DeleteBytes(body, "thinking.budget_tokens")
-			body = ensureClaude55LowEffort(body)
+			body = ensureClaude55DefaultEffort(body)
 		}
 	}
 	return body
 }
 
-// ensureClaude55LowEffort fills output_config.effort with "low" when the client
-// did not ask for a specific effort, so a "disable thinking" request degrades
-// to the lightest accepted setting.
-func ensureClaude55LowEffort(body []byte) []byte {
+// ensureClaude55DefaultEffort fills output_config.effort with "medium" when the
+// client did not ask for a specific effort. medium is the API default, so a
+// "disable thinking" request degrades to the same depth a normal request gets
+// on channels that answer it without an explicit effort.
+func ensureClaude55DefaultEffort(body []byte) []byte {
 	if strings.TrimSpace(gjson.GetBytes(body, "output_config.effort").String()) == "" {
-		next, err := sjson.SetBytes(body, "output_config.effort", "low")
+		next, err := sjson.SetBytes(body, "output_config.effort", "medium")
 		if err == nil {
 			return next
 		}

@@ -10,7 +10,7 @@ import (
 )
 
 // A client that asks to switch thinking off on a 5.5-family model must not get
-// a 400; the request is degraded to the lightest mode/effort the model accepts.
+// a 400; the request is degraded to an accepted mode at the default (medium) effort.
 func TestAdaptThinkingToClaude55_DisabledDegrades(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -21,11 +21,11 @@ func TestAdaptThinkingToClaude55_DisabledDegrades(t *testing.T) {
 		wantBudget bool
 	}{
 		{
-			name:       "opus 5.5 disabled becomes adaptive low",
+			name:       "opus 5.5 disabled becomes adaptive medium",
 			model:      "claude-opus-5-5",
 			body:       `{"model":"claude-opus-5-5","thinking":{"type":"disabled"}}`,
 			wantType:   "adaptive",
-			wantEffort: "low",
+			wantEffort: "medium",
 		},
 		{
 			name:       "opus 5.5 keeps explicit effort",
@@ -35,18 +35,18 @@ func TestAdaptThinkingToClaude55_DisabledDegrades(t *testing.T) {
 			wantEffort: "high",
 		},
 		{
-			name:       "fable 5.2 disabled becomes adaptive low",
+			name:       "fable 5.2 disabled becomes adaptive medium",
 			model:      "claude-fable-5-2",
 			body:       `{"model":"claude-fable-5-2","thinking":{"type":"disabled"}}`,
 			wantType:   "adaptive",
-			wantEffort: "low",
+			wantEffort: "medium",
 		},
 		{
-			name:       "sonnet 5.5 disabled becomes between_tools low",
+			name:       "sonnet 5.5 disabled becomes between_tools medium",
 			model:      "claude-sonnet-5-5",
 			body:       `{"model":"claude-sonnet-5-5","thinking":{"type":"disabled","budget_tokens":4096,"display":"summarized"}}`,
 			wantType:   "between_tools",
-			wantEffort: "low",
+			wantEffort: "medium",
 		},
 		{
 			name:       "sonnet 5.5 clamps xhigh to high",
@@ -74,7 +74,7 @@ func TestAdaptThinkingToClaude55_DisabledDegrades(t *testing.T) {
 			model:      "claude-sonnet-5-5-20260514",
 			body:       `{"model":"claude-sonnet-5-5-20260514","thinking":{"type":"disabled"}}`,
 			wantType:   "between_tools",
-			wantEffort: "low",
+			wantEffort: "medium",
 		},
 	}
 	for _, tc := range cases {
@@ -99,12 +99,12 @@ func TestSanitizeClaudeOpus55DirectRequest_DegradesDisabledThinking(t *testing.T
 	got := sanitizeClaudeOpus55DirectRequestBody(
 		[]byte(`{"model":"claude-sonnet-5-5","thinking":{"type":"disabled"},"messages":[]}`), "claude-sonnet-5-5")
 	require.Equal(t, "between_tools", gjson.GetBytes(got, "thinking.type").String())
-	require.Equal(t, "low", gjson.GetBytes(got, "output_config.effort").String())
+	require.Equal(t, "medium", gjson.GetBytes(got, "output_config.effort").String())
 
 	got = sanitizeClaudeOpus55DirectRequestBody(
 		[]byte(`{"model":"claude-opus-5-5","thinking":{"type":"disabled"},"messages":[]}`), "claude-opus-5-5")
 	require.Equal(t, "adaptive", gjson.GetBytes(got, "thinking.type").String())
-	require.Equal(t, "low", gjson.GetBytes(got, "output_config.effort").String())
+	require.Equal(t, "medium", gjson.GetBytes(got, "output_config.effort").String())
 }
 
 // Validation must accept disabled for every 5.5-family model; the degradation

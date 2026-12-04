@@ -68,9 +68,10 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	}
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
 
-	// 客户端显式关闭思考的请求避开不认 effort 的账号（disabled 会被降级为 adaptive+low）。
-	policyExcluded := s.disabledThinkingExcludedIDs(ctx)
-	excludedIDs = s.withDisabledThinkingExclusions(ctx, excludedIDs)
+	// effort 低于 high 的 Claude 5.5 请求避开不认 effort 的账号（disabled 会被
+	// 降级为 adaptive+medium，不带 effort 即官方默认 medium）。
+	policyExcluded := s.effortSensitiveExcludedIDs(ctx, requestedModel)
+	excludedIDs = s.withEffortSensitiveExclusions(ctx, excludedIDs, requestedModel)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
@@ -149,10 +150,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	ctx = s.withGroupContext(ctx, group)
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
 
-	// 客户端显式关闭思考的请求避开不认 effort 的账号（disabled 会被降级为 adaptive+low）。
+	// effort 低于 high 的 Claude 5.5 请求避开不认 effort 的账号。
 	// 合并进 excludedIDs 后，粘性会话与各层候选过滤都会跳过这些账号。
-	policyExcluded := s.disabledThinkingExcludedIDs(ctx)
-	excludedIDs = s.withDisabledThinkingExclusions(ctx, excludedIDs)
+	policyExcluded := s.effortSensitiveExcludedIDs(ctx, requestedModel)
+	excludedIDs = s.withEffortSensitiveExclusions(ctx, excludedIDs, requestedModel)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
@@ -1215,17 +1216,20 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 	return account.IsSchedulable()
 }
 
-// disabledThinkingExcludedIDs returns the configured accounts to avoid for
-// requests where the client explicitly asked thinking.type=disabled.
+// effortSensitiveExcludedIDs returns the configured accounts to avoid for
+// Claude 5.5 requests that ask for less than high effort (explicit
+// low/medium, thinking.type=disabled, or no effort at all, which the official
+// API treats as medium).
 //
 // Claude 5.5 cannot really turn thinking off: the gateway degrades such a
-// request to adaptive+low (see adaptThinkingToClaude55). Some passthrough
-// upstreams ignore output_config.effort and spend the whole max_tokens budget
-// on thinking, returning no text at all; those accounts can be listed in
-// CLAUDE_DISABLED_THINKING_EXCLUDE_ACCOUNT_IDS so disabled-thinking traffic
-// lands on accounts that honor low effort.
-func (s *GatewayService) disabledThinkingExcludedIDs(ctx context.Context) map[int64]struct{} {
-	if s.cfg == nil || !RequestThinkingDisabled(ctx) {
+// request to adaptive+medium (see adaptThinkingToClaude55). Some passthrough
+// upstreams ignore output_config.effort entirely and always answer at the same
+// shallow depth, so low, medium and "no effort" all collapse together; those
+// accounts can be listed in CLAUDE_DISABLED_THINKING_EXCLUDE_ACCOUNT_IDS so
+// effort-sensitive traffic lands on accounts that honor the ladder. Requests
+// at high/xhigh/max keep the full pool.
+func (s *GatewayService) effortSensitiveExcludedIDs(ctx context.Context, requestedModel string) map[int64]struct{} {
+	if s.cfg == nil || !isEffortSensitiveClaude55Request(ctx, requestedModel) {
 		return nil
 	}
 	raw := strings.TrimSpace(s.cfg.Gateway.ClaudeDisabledThinkingExcludeAccountIDs)
@@ -1245,11 +1249,28 @@ func (s *GatewayService) disabledThinkingExcludedIDs(ctx context.Context) map[in
 	return ids
 }
 
-// withDisabledThinkingExclusions returns excludedIDs extended with the
-// disabled-thinking policy list. The caller's map is never mutated: the handler
+// isEffortSensitiveClaude55Request reports whether the request needs an
+// upstream that honors output_config.effort. Only the 5.5 family has the
+// effort ladder; on those models an absent effort means the API default
+// (medium), so it belongs to the effort-sensitive set too.
+func isEffortSensitiveClaude55Request(ctx context.Context, requestedModel string) bool {
+	if !isClaude55SignedThinkingModel(requestedModel) {
+		return false
+	}
+	if effort := RequestedReasoningEffortFromContext(ctx); effort != nil {
+		switch strings.ToLower(strings.TrimSpace(*effort)) {
+		case "high", "xhigh", "max":
+			return false
+		}
+	}
+	return true
+}
+
+// withEffortSensitiveExclusions returns excludedIDs extended with the
+// effort-sensitive policy list. The caller's map is never mutated: the handler
 // reuses it across failover attempts.
-func (s *GatewayService) withDisabledThinkingExclusions(ctx context.Context, excludedIDs map[int64]struct{}) map[int64]struct{} {
-	policy := s.disabledThinkingExcludedIDs(ctx)
+func (s *GatewayService) withEffortSensitiveExclusions(ctx context.Context, excludedIDs map[int64]struct{}, requestedModel string) map[int64]struct{} {
+	policy := s.effortSensitiveExcludedIDs(ctx, requestedModel)
 	if len(policy) == 0 {
 		return excludedIDs
 	}
