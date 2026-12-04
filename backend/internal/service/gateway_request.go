@@ -367,6 +367,7 @@ func parseGatewayRequestBody(parsed *ParsedRequest, protocol string, validate bo
 	parsed.MetadataUserID = strings.Clone(fields.metadataUID.String())
 
 	thinkingType := fields.thinkingType.String()
+	parsed.ThinkingDisabled = thinkingType == "disabled"
 	parsed.ThinkingEnabled = thinkingType == "enabled" || thinkingType == "adaptive" || thinkingType == "between_tools" ||
 		(protocol == domain.PlatformAnthropic && isClaude55SignedThinkingModel(parsed.Model))
 
@@ -431,10 +432,13 @@ type ParsedRequest struct {
 	MetadataUserID  string          // metadata.user_id（用于会话亲和）
 	HasSystem       bool            // 是否包含 system 字段（包含 null 也视为显式传入）
 	ThinkingEnabled bool            // 是否开启 thinking（部分平台会影响最终模型名）
-	OutputEffort    string          // output_config.effort（Claude API 的推理强度控制）
-	Speed           string          // Anthropic speed（当前可计费值为 "fast"）
-	MaxTokens       int             // max_tokens 值（用于探测请求拦截）
-	SessionContext  *SessionContext // 可选：请求上下文区分因子（nil 时行为不变）
+	// ThinkingDisabled 表示客户端显式传了 thinking.type=disabled。Claude 5.5 会被
+	// 降级成 adaptive+low，调度与流式守卫据此识别"降级请求"。
+	ThinkingDisabled bool            // 是否显式关闭 thinking
+	OutputEffort     string          // output_config.effort（Claude API 的推理强度控制）
+	Speed            string          // Anthropic speed（当前可计费值为 "fast"）
+	MaxTokens        int             // max_tokens 值（用于探测请求拦截）
+	SessionContext   *SessionContext // 可选：请求上下文区分因子（nil 时行为不变）
 
 	protocol      string    // 当前 Body 的协议格式，用于 Body 替换后刷新 raw range
 	systemRange   jsonRange // system/systemInstruction.parts 的 raw JSON 范围，绑定 Body 当前内容

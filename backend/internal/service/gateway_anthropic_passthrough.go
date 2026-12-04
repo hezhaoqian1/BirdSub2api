@@ -307,6 +307,23 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	if input.RequestStream {
 		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
 		if err != nil {
+			var failoverErr *UpstreamFailoverError
+			if errors.As(err, &failoverErr) && gjson.GetBytes(failoverErr.ResponseBody, "error.type").String() == "upstream_empty_output" {
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					ProxyID:            opsUpstreamProxyID(account),
+					ProxyName:          opsUpstreamProxyName(account),
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: resp.StatusCode,
+					UpstreamRequestID:  resp.Header.Get("x-request-id"),
+					Passthrough:        true,
+					Kind:               "empty_output_failover",
+					Message:            "disabled-thinking request produced no visible output; switching account",
+				})
+				logger.LegacyPrintf("service.gateway", "Disabled-thinking stream ended without visible output (account=%d model=%s), attempting failover", account.ID, input.RequestModel)
+				return nil, failoverErr
+			}
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
 			if partial := partialStreamUsageResult(c, resp, streamResult, input.OriginalModel, input.RequestModel, input.StartTime, err); partial != nil {
@@ -476,6 +493,11 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		return nil, errors.New("streaming not supported")
 	}
 
+	// 降级 disabled-thinking 请求的守卫：在出现第一段正文之前不向客户端写任何
+	// 字节（也不发 keepalive），这样上游若是"只思考不产出"的空响应，可以安全换号。
+	guard := newDisabledThinkingStreamGuard(ctx, s.cfg)
+	defer guard.Stop()
+
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	clientDisconnected := false
@@ -586,14 +608,21 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if len(pendingEvent) > 0 {
 						if sawTerminalEvent {
 							pendingEvent = append(pendingEvent, '\n')
-							if _, err := w.Write(pendingEvent); err != nil {
+							if err := guard.WriteBlock(w, pendingEvent); err != nil {
 								clientDisconnected = true
 							}
 						} else {
 							logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Dropping incomplete SSE event at upstream EOF: account=%d bytes=%d", account.ID, len(pendingEvent))
 						}
 					}
-					flusher.Flush()
+					if !guard.Active() || guard.Committed() {
+						flusher.Flush()
+					}
+				}
+				if guard.Active() && !guard.Committed() && !clientDisconnected {
+					// 降级 disabled-thinking 请求整条流没有任何正文：一个字节都没写给客户端，
+					// 直接换号重试，避免客户为"只思考"的 max_tokens 空响应付费。
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, model)
 				}
 				if !sawTerminalEvent {
 					if clientDisconnected && streamInterval > 0 {
@@ -611,14 +640,18 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					if sawTerminalEvent {
 						// 终止事件已收到、仅缺结尾空行：补上事件边界送达，避免客户端丢失 message_stop。
 						pendingEvent = append(pendingEvent, '\n')
-						if _, err := w.Write(pendingEvent); err != nil {
+						if err := guard.WriteBlock(w, pendingEvent); err != nil {
 							clientDisconnected = true
-						} else {
+						} else if !guard.Active() || guard.Committed() {
 							flusher.Flush()
 						}
 					} else {
 						logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Dropping incomplete SSE event after upstream read error: account=%d bytes=%d", account.ID, len(pendingEvent))
 					}
+				}
+				if guard.Active() && !guard.Committed() && !clientDisconnected {
+					// 还没写出任何字节：优先换号，而不是把半截流交给客户端。
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, model)
 				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
@@ -639,6 +672,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			line := ev.line
 			if data, ok := extractAnthropicSSEDataLine(line); ok {
 				trimmed := strings.TrimSpace(data)
+				guard.ObserveSSEData(trimmed)
 				observer.ObserveAnthropic([]byte(trimmed))
 				if anthropicStreamEventIsTerminal("", trimmed) {
 					sawTerminalEvent = true
@@ -666,12 +700,14 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				pendingEvent = append(pendingEvent, '\n')
 				if line == "" {
 					// 按 SSE 事件边界整块写出并刷新，减少每行 flush 带来的 syscall 开销。
-					_, err := w.Write(pendingEvent)
+					err := guard.WriteBlock(w, pendingEvent)
 					pendingEvent = pendingEvent[:0]
 					inPartialEvent = false
 					if err != nil {
 						clientDisconnected = true
 						logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Client disconnected during streaming, continue draining upstream for usage: account=%d", account.ID)
+					} else if guard.Active() && !guard.Committed() {
+						// 守卫仍在缓冲：不 flush，客户端连接保持未提交，空响应可换号。
 					} else {
 						flusher.Flush()
 						lastDataAt = time.Now()
@@ -694,10 +730,25 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, model)
 			}
+			if guard.Active() && !guard.Committed() {
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, model)
+			}
 			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
+
+		case <-guard.TimeoutCh():
+			if guard.Committed() || clientDisconnected {
+				continue
+			}
+			logger.LegacyPrintf("service.gateway", "[Anthropic passthrough] Disabled-thinking stream produced no visible output in time, failing over: account=%d model=%s buffered_bytes=%d", account.ID, model, guard.BufferedBytes())
+			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, model)
 
 		case <-keepaliveCh:
 			if clientDisconnected {
+				continue
+			}
+			if guard.Active() && !guard.Committed() {
+				// 尚未出现正文：keepalive 会提交下游连接，破坏换号重试，先不发。
+				resetKeepaliveTimer()
 				continue
 			}
 			if inPartialEvent {

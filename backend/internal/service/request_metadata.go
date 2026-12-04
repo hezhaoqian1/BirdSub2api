@@ -24,10 +24,12 @@ type singleAccountRetryProbe struct {
 type RequestMetadata struct {
 	IsMaxTokensOneHaikuRequest *bool
 	ThinkingEnabled            *bool
-	PrefetchedStickyAccountID  *int64
-	PrefetchedStickyGroupID    *int64
-	SingleAccountRetry         *bool
-	AccountSwitchCount         *int
+	// ThinkingDisabledRequested 记录客户端是否显式请求 thinking.type=disabled。
+	ThinkingDisabledRequested *bool
+	PrefetchedStickyAccountID *int64
+	PrefetchedStickyGroupID   *int64
+	SingleAccountRetry        *bool
+	AccountSwitchCount        *int
 }
 
 var (
@@ -93,6 +95,15 @@ func WithThinkingEnabled(ctx context.Context, value bool, bridgeOldKeys bool) co
 		md.ThinkingEnabled = &v
 	}, func(base context.Context) context.Context {
 		return context.WithValue(base, ctxkey.ThinkingEnabled, value)
+	})
+}
+
+func WithThinkingDisabledRequested(ctx context.Context, value bool, bridgeOldKeys bool) context.Context {
+	return updateRequestMetadata(ctx, bridgeOldKeys, func(md *RequestMetadata) {
+		v := value
+		md.ThinkingDisabledRequested = &v
+	}, func(base context.Context) context.Context {
+		return context.WithValue(base, ctxkey.ThinkingDisabledRequested, value)
 	})
 }
 
@@ -175,6 +186,26 @@ func ThinkingEnabledFromContext(ctx context.Context) (bool, bool) {
 		return value, true
 	}
 	return false, false
+}
+
+func ThinkingDisabledRequestedFromContext(ctx context.Context) (bool, bool) {
+	if md := metadataFromContext(ctx); md != nil && md.ThinkingDisabledRequested != nil {
+		return *md.ThinkingDisabledRequested, true
+	}
+	if ctx == nil {
+		return false, false
+	}
+	if value, ok := ctx.Value(ctxkey.ThinkingDisabledRequested).(bool); ok {
+		return value, true
+	}
+	return false, false
+}
+
+// RequestThinkingDisabled reports whether the client explicitly asked for
+// thinking.type=disabled (as opposed to simply omitting the field).
+func RequestThinkingDisabled(ctx context.Context) bool {
+	disabled, ok := ThinkingDisabledRequestedFromContext(ctx)
+	return ok && disabled
 }
 
 func PrefetchedStickyGroupIDFromContext(ctx context.Context) (int64, bool) {

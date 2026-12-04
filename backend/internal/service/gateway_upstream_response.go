@@ -794,6 +794,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		return nil, errors.New("streaming not supported")
 	}
 
+	// 降级 disabled-thinking 请求的守卫：首段正文出现前不向客户端写任何字节，
+	// 让"只思考不产出"的空响应可以安全换号重试。
+	guard := newDisabledThinkingStreamGuard(ctx, s.cfg)
+	defer guard.Stop()
+
 	usage := &ClaudeUsage{}
 	var firstTokenMs *int
 	scanner := bufio.NewScanner(resp.Body)
@@ -1120,6 +1125,11 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				queueBudget.release(len(ev.line))
 			}
 			if !ok {
+				if guard.Active() && !guard.Committed() && !clientDisconnected {
+					// 降级 disabled-thinking 请求整条流没有任何正文：一个字节都没写出，
+					// 换号重试，避免客户为"只思考"的空响应付费。
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
+				}
 				// 上游完成，返回结果
 				if !sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
@@ -1127,6 +1137,9 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 			}
 			if ev.err != nil {
+				if guard.Active() && !guard.Committed() && !clientDisconnected {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
+				}
 				if sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
@@ -1187,15 +1200,21 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					return nil, err
 				}
 
+				if data != "" {
+					guard.ObserveSSEData(data)
+				}
+
 				for _, block := range outputBlocks {
 					if !clientDisconnected {
 						restored := reverseToolNamesIfPresentString(c, block)
-						if _, werr := io.WriteString(w, restored); werr != nil {
+						if werr := guard.WriteBlock(w, []byte(restored)); werr != nil {
 							clientDisconnected = true
 							logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
 							// 不 break：客户端断开后仍需继续合并本事件及后续事件的 usage，
 							// 否则会漏计当前事件携带的 usage 导致少计费。后续写入由
 							// clientDisconnected 守卫跳过。
+						} else if guard.Active() && !guard.Committed() {
+							// 守卫缓冲中：不 flush，保持连接未提交以支持换号。
 						} else {
 							flusher.Flush()
 							lastDataAt = time.Now()
@@ -1230,11 +1249,26 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if s.rateLimitService != nil {
 				s.rateLimitService.HandleStreamTimeout(ctx, account, originalModel)
 			}
+			if guard.Active() && !guard.Committed() {
+				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
+			}
 			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
 			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
 
+		case <-guard.TimeoutCh():
+			if guard.Committed() || clientDisconnected {
+				continue
+			}
+			logger.LegacyPrintf("service.gateway", "Disabled-thinking stream produced no visible output in time, failing over: account=%d model=%s buffered_bytes=%d", account.ID, originalModel, guard.BufferedBytes())
+			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
+
 		case <-keepaliveCh:
 			if clientDisconnected {
+				continue
+			}
+			if guard.Active() && !guard.Committed() {
+				// 尚未出现正文：keepalive 会提交下游连接，破坏换号重试，先不发。
+				resetKeepaliveTimer()
 				continue
 			}
 			if time.Since(lastDataAt) < keepaliveInterval {

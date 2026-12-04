@@ -6,10 +6,12 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	mathrand "math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,6 +68,10 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	}
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
 
+	// 客户端显式关闭思考的请求避开不认 effort 的账号（disabled 会被降级为 adaptive+low）。
+	policyExcluded := s.disabledThinkingExcludedIDs(ctx)
+	excludedIDs = s.withDisabledThinkingExclusions(ctx, excludedIDs)
+
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
@@ -79,6 +85,11 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	// 注意：强制平台模式不走混合调度
 	if (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform {
 		account, err := s.selectAccountWithMixedScheduling(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
+		if err != nil && len(policyExcluded) > 0 && errors.Is(err, ErrNoAvailableAccounts) {
+			// 排除名单是为了避开不认 effort 的账号；若分组里只剩这些账号，
+			// 宁可让它们兜底（配合首段缓冲保护），也不要直接 503。
+			account, err = s.selectAccountWithMixedScheduling(ctx, groupID, sessionHash, requestedModel, withoutIDs(excludedIDs, policyExcluded), platform)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -88,10 +99,29 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	// antigravity 分组、强制平台模式或无分组使用单平台选择
 	// 注意：强制平台模式也必须遵守分组限制，不再回退到全平台查询
 	account, err := s.selectAccountForModelWithPlatform(ctx, groupID, sessionHash, requestedModel, excludedIDs, platform)
+	if err != nil && len(policyExcluded) > 0 && errors.Is(err, ErrNoAvailableAccounts) {
+		account, err = s.selectAccountForModelWithPlatform(ctx, groupID, sessionHash, requestedModel, withoutIDs(excludedIDs, policyExcluded), platform)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return s.hydrateSelectedAccount(ctx, account)
+}
+
+// withoutIDs removes the given IDs from an exclusion map, returning a copy so
+// the caller's map (reused across failover attempts) is never mutated.
+func withoutIDs(excludedIDs, remove map[int64]struct{}) map[int64]struct{} {
+	if len(excludedIDs) == 0 || len(remove) == 0 {
+		return excludedIDs
+	}
+	next := make(map[int64]struct{}, len(excludedIDs))
+	for id := range excludedIDs {
+		if _, drop := remove[id]; drop {
+			continue
+		}
+		next[id] = struct{}{}
+	}
+	return next
 }
 
 // SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
@@ -118,6 +148,11 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 	ctx = s.withGroupContext(ctx, group)
 	ctx = s.withGatewayProfitControlGate(ctx, groupID)
+
+	// 客户端显式关闭思考的请求避开不认 effort 的账号（disabled 会被降级为 adaptive+low）。
+	// 合并进 excludedIDs 后，粘性会话与各层候选过滤都会跳过这些账号。
+	policyExcluded := s.disabledThinkingExcludedIDs(ctx)
+	excludedIDs = s.withDisabledThinkingExclusions(ctx, excludedIDs)
 
 	// Claude Code 限制可能已将 groupID 解析为 fallback group，
 	// 渠道限制预检查必须使用解析后的分组。
@@ -226,6 +261,21 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	}
 	if len(accounts) == 0 {
 		return nil, ErrNoAvailableAccounts
+	}
+	if len(policyExcluded) > 0 {
+		// 从候选集里物理移除不认 effort 的账号，避免它们被优先层或粘性层选中。
+		// 若移除后不剩任何账号，则回退为不排除：宁可让兜底账号配合首段缓冲保护，
+		// 也不要因为排除名单直接返回 503。
+		filtered := make([]Account, 0, len(accounts))
+		for i := range accounts {
+			if _, denied := policyExcluded[accounts[i].ID]; denied {
+				continue
+			}
+			filtered = append(filtered, accounts[i])
+		}
+		if len(filtered) > 0 {
+			accounts = filtered
+		}
 	}
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
@@ -1163,6 +1213,54 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 		return false
 	}
 	return account.IsSchedulable()
+}
+
+// disabledThinkingExcludedIDs returns the configured accounts to avoid for
+// requests where the client explicitly asked thinking.type=disabled.
+//
+// Claude 5.5 cannot really turn thinking off: the gateway degrades such a
+// request to adaptive+low (see adaptThinkingToClaude55). Some passthrough
+// upstreams ignore output_config.effort and spend the whole max_tokens budget
+// on thinking, returning no text at all; those accounts can be listed in
+// CLAUDE_DISABLED_THINKING_EXCLUDE_ACCOUNT_IDS so disabled-thinking traffic
+// lands on accounts that honor low effort.
+func (s *GatewayService) disabledThinkingExcludedIDs(ctx context.Context) map[int64]struct{} {
+	if s.cfg == nil || !RequestThinkingDisabled(ctx) {
+		return nil
+	}
+	raw := strings.TrimSpace(s.cfg.Gateway.ClaudeDisabledThinkingExcludeAccountIDs)
+	if raw == "" {
+		return nil
+	}
+	ids := make(map[int64]struct{})
+	for _, part := range strings.Split(raw, ",") {
+		v, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+		if err == nil && v > 0 {
+			ids[v] = struct{}{}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return ids
+}
+
+// withDisabledThinkingExclusions returns excludedIDs extended with the
+// disabled-thinking policy list. The caller's map is never mutated: the handler
+// reuses it across failover attempts.
+func (s *GatewayService) withDisabledThinkingExclusions(ctx context.Context, excludedIDs map[int64]struct{}) map[int64]struct{} {
+	policy := s.disabledThinkingExcludedIDs(ctx)
+	if len(policy) == 0 {
+		return excludedIDs
+	}
+	merged := make(map[int64]struct{}, len(excludedIDs)+len(policy))
+	for id := range excludedIDs {
+		merged[id] = struct{}{}
+	}
+	for id := range policy {
+		merged[id] = struct{}{}
+	}
+	return merged
 }
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {

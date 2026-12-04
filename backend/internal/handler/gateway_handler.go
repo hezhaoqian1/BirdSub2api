@@ -210,6 +210,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
+	// 显式 disabled 的请求会在 Claude 5.5 上被降级为 adaptive+low；调度与流式守卫需要这个标识。
+	c.Request = c.Request.WithContext(service.WithThinkingDisabledRequested(c.Request.Context(), parsedReq.ThinkingDisabled, h.metadataBridgeEnabled()))
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
@@ -2226,6 +2228,8 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	reqLog = reqLog.With(zap.String("model", parsedReq.Model), zap.Bool("stream", parsedReq.Stream))
 	// 在请求上下文中记录 thinking 状态，供 Antigravity 最终模型 key 推导/模型维度限流使用
 	c.Request = c.Request.WithContext(service.WithThinkingEnabled(c.Request.Context(), parsedReq.ThinkingEnabled, h.metadataBridgeEnabled()))
+	// 显式 disabled 的请求会在 Claude 5.5 上被降级为 adaptive+low；调度与流式守卫需要这个标识。
+	c.Request = c.Request.WithContext(service.WithThinkingDisabledRequested(c.Request.Context(), parsedReq.ThinkingDisabled, h.metadataBridgeEnabled()))
 
 	// 验证 model 必填
 	if parsedReq.Model == "" {
