@@ -50,6 +50,11 @@ const (
 	// ThinkingEnabled 标识当前请求是否开启 thinking（用于 Antigravity 最终模型名推导与模型维度限流）
 	ThinkingEnabled Key = "ctx_thinking_enabled"
 
+	// ThinkingDisabledRequested 标识客户端显式请求了 thinking.type=disabled。
+	// Claude 5.5 会把该请求降级为 adaptive+low（见 adaptThinkingToClaude55），
+	// 调度时据此避开不认 effort、会用满思考预算却不产出正文的账号。
+	ThinkingDisabledRequested Key = "ctx_thinking_disabled_requested"
+
 	// OpenAIImageGenerationIntent 标识 OpenAI 请求会触发生图能力（用于图片能力维度限流）
 	OpenAIImageGenerationIntent Key = "ctx_openai_image_generation_intent"
 

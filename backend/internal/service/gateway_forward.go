@@ -877,6 +877,22 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		writerSizeBeforeStream := c.Writer.Size()
 		streamResult, err := s.handleStreamingResponse(ctx, resp, c, account, startTime, originalModel, reqModel, shouldMimicClaudeCode)
 		if err != nil {
+			var failoverErr *UpstreamFailoverError
+			if errors.As(err, &failoverErr) && gjson.GetBytes(failoverErr.ResponseBody, "error.type").String() == "upstream_empty_output" {
+				appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+					ProxyID:            opsUpstreamProxyID(account),
+					ProxyName:          opsUpstreamProxyName(account),
+					Platform:           account.Platform,
+					AccountID:          account.ID,
+					AccountName:        account.Name,
+					UpstreamStatusCode: resp.StatusCode,
+					UpstreamRequestID:  resp.Header.Get("x-request-id"),
+					Kind:               "empty_output_failover",
+					Message:            "disabled-thinking request produced no visible output; switching account",
+				})
+				logger.LegacyPrintf("service.gateway", "Disabled-thinking stream ended without visible output (account=%d model=%s), attempting failover", account.ID, reqModel)
+				return nil, failoverErr
+			}
 			var sseErr *sseStreamErrorEventError
 			if errors.As(err, &sseErr) {
 				return nil, s.sseStreamErrorEventFailover(ctx, c, account, resp, sseErr.RawData, reqModel, c.Writer.Size() != writerSizeBeforeStream)
