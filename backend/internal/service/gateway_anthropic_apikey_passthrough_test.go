@@ -1841,8 +1841,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_Non2xxRecordsOllamaActivity(t
 }
 
 func TestOpus55RejectsUnsupportedParametersBeforeMimicry(t *testing.T) {
+	// thinking.type=disabled is accepted and degraded to adaptive+low by
+	// adaptThinkingToClaude55, see claude55_disabled_thinking_test.go.
 	for _, typ := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
-		for _, field := range []string{`"thinking":{"type":"disabled"}`, `"thinking":{"type":"enabled","budget_tokens":1024}`, `"tool_choice":{"type":"any"}`, `"tool_choice":{"type":"tool","name":"lookup"}`} {
+		for _, field := range []string{`"thinking":{"type":"enabled","budget_tokens":1024}`, `"tool_choice":{"type":"any"}`, `"tool_choice":{"type":"tool","name":"lookup"}`} {
 			for _, count := range []bool{false, true} {
 				rec := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(rec)
@@ -1885,7 +1887,8 @@ func TestOpus55ThinkingDefaultPreservesSignedHistory(t *testing.T) {
 
 func TestSonnet55RejectsUnsupportedParametersBeforeMimicry(t *testing.T) {
 	fields := []string{
-		`"thinking":{"type":"disabled"}`,
+		// disabled is accepted and degraded to between_tools+low by
+		// adaptThinkingToClaude55, see claude55_disabled_thinking_test.go.
 		`"thinking":{"type":"enabled","budget_tokens":1024}`,
 		`"thinking":{"type":"between_tools"},"output_config":{"effort":"xhigh"}`,
 		`"thinking":{"type":"between_tools","display":"summarized"}`,

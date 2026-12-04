@@ -63,6 +63,10 @@ func TestValidateHaiku55Request(t *testing.T) {
 		`{"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}`,
 		`{"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}`,
 		`{"thinking":{"type":"disabled"}}`,
+		// xhigh/max are clamped to high by adaptThinkingToClaude55 instead of
+		// being rejected.
+		`{"thinking":{"type":"disabled"},"output_config":{"effort":"xhigh"}}`,
+		`{"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}`,
 		`{"tool_choice":{"type":"any"}}`,
 		`{"tool_choice":{"type":"tool","name":"x"}}`,
 		`{"temperature":1}`,
@@ -74,8 +78,6 @@ func TestValidateHaiku55Request(t *testing.T) {
 	bad := []string{
 		`{"thinking":{"type":"enabled","budget_tokens":2048}}`,
 		`{"thinking":{"type":"between_tools"}}`,
-		`{"thinking":{"type":"disabled"},"output_config":{"effort":"xhigh"}}`,
-		`{"thinking":{"type":"disabled"},"output_config":{"effort":"max"}}`,
 		`{"thinking":{"type":"adaptive","budget_tokens":1024}}`,
 		`{"temperature":0}`,
 		`{"top_p":1}`,

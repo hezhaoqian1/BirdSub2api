@@ -24,6 +24,9 @@ func sanitizeClaudeOpus55RequestBody(body []byte, modelID string) []byte {
 	if strings.TrimSpace(modelID) == "" {
 		modelID = gjson.GetBytes(body, "model").String()
 	}
+	// 5.5-family thinking degradation also covers sonnet/haiku/fable, not just
+	// Opus 5.5, so it runs before the Opus-only branch below.
+	body = adaptThinkingToClaude55(body, modelID)
 	if !isClaudeOpus55Model(modelID) {
 		return body
 	}
