@@ -216,14 +216,14 @@ func TestRequestThinkingDisabled(t *testing.T) {
 	}
 }
 
-func TestDisabledThinkingExcludedIDs(t *testing.T) {
+func TestEffortSensitiveExcludedIDs(t *testing.T) {
 	svc := &GatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		ClaudeDisabledThinkingExcludeAccountIDs: "111, 187,abc,0,-5",
 	}}}
-	if got := svc.disabledThinkingExcludedIDs(context.Background()); got != nil {
-		t.Fatalf("without the disabled flag exclusions must be nil, got %v", got)
-	}
-	got := svc.disabledThinkingExcludedIDs(disabledThinkingTestContext(true))
+	ctx := context.Background()
+
+	// 5.5 模型不带 effort = 官方默认 medium，同样是不认 effort 账号的雷区。
+	got := svc.effortSensitiveExcludedIDs(ctx, "claude-opus-5-5")
 	if len(got) != 2 {
 		t.Fatalf("expected 2 parsed ids, got %v", got)
 	}
@@ -233,25 +233,52 @@ func TestDisabledThinkingExcludedIDs(t *testing.T) {
 		}
 	}
 
+	for _, effort := range []string{"low", "medium", "minimal", "none"} {
+		if got := svc.effortSensitiveExcludedIDs(WithRequestedReasoningEffort(ctx, effort), "claude-sonnet-5-5"); len(got) != 2 {
+			t.Fatalf("effort %s should be excluded, got %v", effort, got)
+		}
+	}
+	for _, effort := range []string{"high", "xhigh", "max"} {
+		if got := svc.effortSensitiveExcludedIDs(WithRequestedReasoningEffort(ctx, effort), "claude-opus-5-5"); got != nil {
+			t.Fatalf("effort %s must keep the full pool, got %v", effort, got)
+		}
+	}
+
+	// disabled 且没有显式 effort 会被降级为 medium，按 effort-sensitive 处理；
+	// disabled+high 仍留给 high 池。
+	if got := svc.effortSensitiveExcludedIDs(disabledThinkingTestContext(true), "claude-opus-5-5"); len(got) != 2 {
+		t.Fatalf("disabled without effort must be excluded, got %v", got)
+	}
+	disabledHigh := WithRequestedReasoningEffort(disabledThinkingTestContext(true), "high")
+	if got := svc.effortSensitiveExcludedIDs(disabledHigh, "claude-opus-5-5"); got != nil {
+		t.Fatalf("disabled+high must keep the full pool, got %v", got)
+	}
+
+	// 非 5.5 模型没有 effort 阶梯，不受影响。
+	if got := svc.effortSensitiveExcludedIDs(ctx, "claude-opus-4-8"); got != nil {
+		t.Fatalf("non-5.5 model must not be excluded, got %v", got)
+	}
+
 	empty := &GatewayService{cfg: &config.Config{}}
-	if got := empty.disabledThinkingExcludedIDs(disabledThinkingTestContext(true)); got != nil {
+	if got := empty.effortSensitiveExcludedIDs(ctx, "claude-opus-5-5"); got != nil {
 		t.Fatalf("empty config must yield nil, got %v", got)
 	}
 
 	noCfg := &GatewayService{}
-	if got := noCfg.disabledThinkingExcludedIDs(disabledThinkingTestContext(true)); got != nil {
+	if got := noCfg.effortSensitiveExcludedIDs(ctx, "claude-opus-5-5"); got != nil {
 		t.Fatalf("nil config must yield nil, got %v", got)
 	}
 }
 
-func TestWithDisabledThinkingExclusionsAndWithoutIDs(t *testing.T) {
+func TestWithEffortSensitiveExclusionsAndWithoutIDs(t *testing.T) {
 	svc := &GatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{
 		ClaudeDisabledThinkingExcludeAccountIDs: "111",
 	}}}
 	ctx := disabledThinkingTestContext(true)
+	model := "claude-opus-5-5"
 	caller := map[int64]struct{}{190: {}}
 
-	merged := svc.withDisabledThinkingExclusions(ctx, caller)
+	merged := svc.withEffortSensitiveExclusions(ctx, caller, model)
 	if len(merged) != 2 {
 		t.Fatalf("merged exclusions = %v, want caller id + policy id", merged)
 	}
@@ -265,13 +292,13 @@ func TestWithDisabledThinkingExclusionsAndWithoutIDs(t *testing.T) {
 		t.Fatal("caller map must not be mutated")
 	}
 
-	// 未开启 disabled 标识时不追加策略 ID。
-	plain := svc.withDisabledThinkingExclusions(context.Background(), caller)
-	if len(plain) != 1 {
-		t.Fatalf("plain merge = %v, want only caller ids", plain)
+	// high effort 不追加策略 ID。
+	high := svc.withEffortSensitiveExclusions(WithRequestedReasoningEffort(ctx, "high"), caller, model)
+	if len(high) != 1 {
+		t.Fatalf("high-effort merge = %v, want only caller ids", high)
 	}
 
-	restored := withoutIDs(merged, svc.disabledThinkingExcludedIDs(ctx))
+	restored := withoutIDs(merged, svc.effortSensitiveExcludedIDs(ctx, model))
 	if len(restored) != 1 {
 		t.Fatalf("withoutIDs = %v, want only caller ids", restored)
 	}

@@ -183,8 +183,8 @@ func (s *OpenAIGatewayService) buildNativeAnthropicUpstreamRequest(
 	}
 
 	// Same 5.5-family degradation as the direct /v1/messages builders: a
-	// client "disable thinking" request becomes the lightest accepted mode
-	// instead of an upstream 400.
+	// client "disable thinking" request becomes an accepted mode at the
+	// default (medium) effort instead of an upstream 400.
 	body = adaptThinkingToClaude55(body, gjson.GetBytes(body, "model").String())
 
 	// Ollama Cloud DeepSeek 出站 max_tokens clamp：判定与 nativeAnthropicTargetURL

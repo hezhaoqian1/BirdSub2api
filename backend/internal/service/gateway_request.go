@@ -761,7 +761,7 @@ func validateClaude55Request(body []byte, model string) error {
 	case "disabled":
 		// 5.5 models other than Haiku 5.5 cannot switch thinking off. Instead of
 		// rejecting the request, adaptThinkingToClaude55 degrades it to the
-		// lightest accepted mode (adaptive / between_tools + low effort) before
+		// accepted mode (adaptive / between_tools + medium effort) before
 		// forwarding, so a client "disable thinking" request still succeeds.
 		break
 	case "enabled":
