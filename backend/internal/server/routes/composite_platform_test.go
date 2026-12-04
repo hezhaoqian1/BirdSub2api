@@ -437,12 +437,12 @@ func TestCompositeTargetPlatformMiddlewareAdaptsThinkingToRewrittenModel(t *test
 			wantThinking:  `{"type":"adaptive"}`,
 		},
 		{
-			name:          "disabled becomes between_tools low on sonnet 5.5",
+			name:          "disabled becomes between_tools medium on sonnet 5.5",
 			publicModel:   "claude-sonnet-5",
 			upstreamModel: "claude-sonnet-5-5",
 			thinking:      `{"type":"disabled"}`,
 			wantThinking:  `{"type":"between_tools"}`,
-			wantExtra:     `,"output_config":{"effort":"low"}`,
+			wantExtra:     `,"output_config":{"effort":"medium"}`,
 		},
 		{
 			name:          "model not rewritten keeps enabled",
