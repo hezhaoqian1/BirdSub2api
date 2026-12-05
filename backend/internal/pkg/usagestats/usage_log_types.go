@@ -295,8 +295,12 @@ type UsageLogFilters struct {
 	BillingType           *int8
 	BillingMode           string
 	UpstreamModelMismatch *bool
-	StartTime             *time.Time
-	EndTime               *time.Time
+	// Endpoint filters used by the admin user breakdown. Values are the same
+	// strings usage_logs stores after the 'unknown' folding.
+	InboundEndpoint  string
+	UpstreamEndpoint string
+	StartTime        *time.Time
+	EndTime          *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 }

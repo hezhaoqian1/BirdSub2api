@@ -11,6 +11,14 @@ import (
 
 // GetAccountStatsWithUsageFilters keeps historical usage, including deleted accounts.
 func (r *usageLogRepository) GetAccountStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters) (results []usagestats.AccountStat, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	rollupFilters := filters
+	rollupFilters.StartTime = &startTime
+	rollupFilters.EndTime = &endTime
+	rollupFilters.ModelFilterSource = usagestats.ModelSourceRequested
+	if stats, ok := r.getAccountStatsFromRollup(ctx, rollupFilters); ok {
+		return stats, nil
+	}
 	query := `
 		SELECT
 			COALESCE(ul.account_id, 0) as account_id,

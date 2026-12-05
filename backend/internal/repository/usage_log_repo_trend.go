@@ -28,6 +28,10 @@ type APIKeyUsageTrendPoint = usagestats.APIKeyUsageTrendPoint
 
 // GetAPIKeyUsageTrend returns usage trend data grouped by API key and date
 func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) (results []APIKeyUsageTrendPoint, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if points, ok := r.getAPIKeyUsageTrendFromRollup(ctx, startTime, endTime, granularity, limit); ok {
+		return points, nil
+	}
 	dateFormat := safeDateFormat(granularity)
 
 	query := fmt.Sprintf(`
@@ -83,6 +87,10 @@ func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime,
 
 // GetUserUsageTrend returns usage trend data grouped by user and date
 func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int, metric string) (results []UserUsageTrendPoint, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if points, ok := r.getUserUsageTrendFromRollup(ctx, startTime, endTime, granularity, limit, metric); ok {
+		return points, nil
+	}
 	dateFormat := safeDateFormat(granularity)
 	rankExpr := "SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens)"
 	if metric == "actual_cost" {
@@ -147,6 +155,10 @@ func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, e
 func (r *usageLogRepository) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (result *UserSpendingRankingResponse, err error) {
 	if limit <= 0 {
 		limit = 12
+	}
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if ranking, ok := r.getUserSpendingRankingFromRollup(ctx, startTime, endTime, limit); ok {
+		return ranking, nil
 	}
 
 	query := `
@@ -287,6 +299,16 @@ func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, start
 		if aggregatedErr == nil && len(aggregated) > 0 {
 			return aggregated, nil
 		}
+	}
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if points, ok := r.getUsageTrendFromRollup(ctx, usagestats.UsageLogFilters{
+		UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		Model: model, ModelFilterSource: modelSource, RequestType: requestType, Stream: stream,
+		BillingType: billingType, BillingMode: billingMode,
+		UpstreamModelMismatch: upstreamModelMismatch, NativeCompactionV2: nativeCompactionV2,
+		StartTime: &startTime, EndTime: &endTime,
+	}, granularity); ok {
+		return points, nil
 	}
 
 	dateFormat := safeDateFormat(granularity)
@@ -449,6 +471,16 @@ func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.C
 }
 
 func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []ModelStat, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if stats, ok := r.getModelStatsFromRollup(ctx, usagestats.UsageLogFilters{
+		UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		Model: model, ModelFilterSource: source, RequestType: requestType, Stream: stream,
+		BillingType: billingType, BillingMode: billingMode,
+		UpstreamModelMismatch: upstreamModelMismatch, NativeCompactionV2: nativeCompactionV2,
+		StartTime: &startTime, EndTime: &endTime,
+	}, source); ok {
+		return stats, nil
+	}
 	modelExpr := resolveModelDimensionExpression(source)
 
 	query := fmt.Sprintf(`
@@ -530,6 +562,16 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 }
 
 func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []usagestats.GroupStat, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if stats, ok := r.getGroupStatsFromRollup(ctx, usagestats.UsageLogFilters{
+		UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+		Model: model, ModelFilterSource: usagestats.ModelSourceRequested, RequestType: requestType,
+		Stream: stream, BillingType: billingType, BillingMode: billingMode,
+		UpstreamModelMismatch: upstreamModelMismatch, NativeCompactionV2: nativeCompactionV2,
+		StartTime: &startTime, EndTime: &endTime,
+	}); ok {
+		return stats, nil
+	}
 	query := `
 		SELECT
 			COALESCE(ul.group_id, 0) as group_id,
@@ -613,6 +655,10 @@ func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, start
 
 // GetUserBreakdownStats returns per-user usage breakdown within a specific dimension.
 func (r *usageLogRepository) GetUserBreakdownStats(ctx context.Context, startTime, endTime time.Time, dim usagestats.UserBreakdownDimension, limit int) (results []usagestats.UserBreakdownItem, err error) {
+	// Fork: complete hours come from usage_admin_hourly_rollups, edges stay raw.
+	if items, ok := r.getUserBreakdownFromRollup(ctx, startTime, endTime, dim, limit); ok {
+		return items, nil
+	}
 	query := `
 		SELECT
 			COALESCE(ul.user_id, 0) as user_id,
