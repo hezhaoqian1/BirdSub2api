@@ -201,6 +201,10 @@ func (s *OpenAIGatewayService) resolveCCFallbackTarget(account *Account) (apiKey
 // 统一由 handleOpenAIUpstreamTransportError 归一为 failover。
 //
 // userAgent 为空时保留默认 UA；Grok 的默认 UA 兜底由调用方解析后传入。
+//
+// 首字期限：本函数不加任何期限（Responses 回退、Messages 回退等路径保持原样）。
+// 原生 CC 直转路径改用 sendCCUpstreamRequestGuarded，受
+// gateway.openai_chat_first_output_timeout_seconds 约束。
 func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	ctx context.Context,
 	c *gin.Context,
@@ -212,6 +216,92 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	userAgent string,
 	grokCacheIdentity string,
 ) (*http.Response, error) {
+	upstreamReq, err := s.buildCCUpstreamRequest(ctx, c, account, targetURL, body, stream, bearerToken, userAgent, grokCacheIdentity)
+	if err != nil {
+		return nil, err
+	}
+	proxyURL := ""
+	if account.ProxyID != nil && account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
+	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	if err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
+	return resp, nil
+}
+
+// sendCCUpstreamRequestGuarded 在 sendCCUpstreamRequest 之上加「等待响应头」的
+// 首字期限：raw CC 直转遇到上游排队时既不回响应头也不报错，只有这个期限能把
+// 请求从坏账号上摘走。超时返回 first_output_timeout failover 错误（此时尚未写出
+// 任何客户端字节）；其余错误语义与原版一致。
+//
+// 返回的 guard 交给 streamRawChatCompletions 继续约束首个语义数据行，调用方
+// defer Close。timeout<=0（默认）时 guard 为 nil，行为与原版逐字节一致。
+func (s *OpenAIGatewayService) sendCCUpstreamRequestGuarded(
+	requestCtx context.Context,
+	c *gin.Context,
+	account *Account,
+	targetURL string,
+	body []byte,
+	stream bool,
+	bearerToken string,
+	userAgent string,
+	grokCacheIdentity string,
+	startTime time.Time,
+	originalModel string,
+	upstreamModel string,
+) (*http.Response, *chatFirstOutputGuard, error) {
+	timeout := s.openAIChatFirstOutputTimeout()
+	upstreamReq, err := s.buildCCUpstreamRequest(requestCtx, c, account, targetURL, body, stream, bearerToken, userAgent, grokCacheIdentity)
+	if err != nil {
+		return nil, nil, err
+	}
+	proxyURL := ""
+	if account.ProxyID != nil && account.Proxy != nil {
+		proxyURL = account.Proxy.URL()
+	}
+	var guard *chatFirstOutputGuard
+	if timeout > 0 && stream {
+		// 只约束流式请求：非流式请求的响应头要等整段生成结束才返回，「等响应头」
+		// 等价于「等整个响应」，用首字期限拦它会误杀长回答。
+		// buildCCUpstreamRequest 已把请求上下文 detach 为上游上下文；这里再叠一层
+		// 可取消的守卫，超时只会取消上游请求，不会牵连客户端请求。
+		guardedCtx, g := newChatFirstOutputGuard(upstreamReq.Context(), timeout)
+		guard = g
+		upstreamReq = upstreamReq.WithContext(guardedCtx)
+	}
+	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	if err != nil {
+		if guard.Fired() {
+			guard.Close()
+			return nil, nil, s.newOpenAIChatFirstOutputTimeoutError(c, account, startTime, originalModel, upstreamModel, timeout, "response_header", nil)
+		}
+		guard.Close()
+		return nil, nil, s.handleOpenAIUpstreamTransportError(requestCtx, c, account, err, false)
+	}
+	if guard.Fired() {
+		// 响应头在截止之后才到：上游排队过久，丢弃并换号，不把几十秒的首字
+		// 直接透传给客户端。
+		_ = resp.Body.Close()
+		guard.Close()
+		return nil, nil, s.newOpenAIChatFirstOutputTimeoutError(c, account, startTime, originalModel, upstreamModel, timeout, "response_header", resp.Header)
+	}
+	return resp, guard, nil
+}
+
+// buildCCUpstreamRequest 构建 CC 上游请求（不含发送）。
+func (s *OpenAIGatewayService) buildCCUpstreamRequest(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	targetURL string,
+	body []byte,
+	stream bool,
+	bearerToken string,
+	userAgent string,
+	grokCacheIdentity string,
+) (*http.Request, error) {
 	// DeepSeek thinking mode 要求历史 assistant 回传 reasoning_content。
 	// Responses→CC 回退在加密-only / 缺 reasoning item 且缓存未命中时会漏掉该
 	// 字段，上游 400 "The `reasoning_content` in the thinking mode must be
@@ -264,15 +354,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	account.ApplyHeaderOverrides(upstreamReq.Context(), upstreamReq.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, upstreamReq.Header, body)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
-	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
-	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
-	}
-	return resp, nil
+	return upstreamReq, nil
 }
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。

@@ -166,6 +166,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	// 首字超时换号单独计数并设很小上界：每次换号都要等满一个期限，多轮换号
+	// 会让客户等 N×期限（比不换号更糟）。与 Responses 路径一致，只换一次。
+	firstOutputTimeoutSwitchCount := 0
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 
@@ -350,6 +353,14 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
+					if openAIChatFirstOutputFailoverExhausted(failoverErr, &firstOutputTimeoutSwitchCount) {
+						reqLog.Warn("openai_chat_completions.first_output_timeout_failover_exhausted",
+							zap.Int64("account_id", account.ID),
+							zap.Int("switch_count", firstOutputTimeoutSwitchCount),
+						)
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
 					// Pool mode: retry on the same account
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
@@ -444,4 +455,23 @@ func resolveOpenAIUpstreamEndpoint(c *gin.Context, account *service.Account, res
 		return EndpointChatCompletions
 	}
 	return GetUpstreamEndpoint(c, account.Platform)
+}
+
+// maxOpenAIChatFirstOutputSwitches 限制首字超时换号的次数。每次换号都要再等满
+// 一个期限，多轮换号 = 客户等 N×期限，比不换号更糟。1 次足够把请求从坏上游
+// 摘到同组的健康上游；再卡就说明整组都在排队，早点报错比让客户干等好。
+const maxOpenAIChatFirstOutputSwitches = 1
+
+// openAIChatFirstOutputFailoverExhausted 在首字超时换号次数用尽时返回 true，
+// 否则消耗一次预算并返回 false。非首字类错误直接放行（返回 false），保持原有
+// 的 maxAccountSwitches 语义。
+func openAIChatFirstOutputFailoverExhausted(failoverErr *service.UpstreamFailoverError, switchCount *int) bool {
+	if failoverErr == nil || switchCount == nil || !failoverErr.IsOpenAIFirstOutputTimeout() {
+		return false
+	}
+	if *switchCount >= maxOpenAIChatFirstOutputSwitches {
+		return true
+	}
+	*switchCount = *switchCount + 1
+	return false
 }

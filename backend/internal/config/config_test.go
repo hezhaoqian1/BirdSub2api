@@ -2025,6 +2025,16 @@ func TestValidateConfigErrors(t *testing.T) {
 			wantErr: "gateway.openai_high_effort_first_output_timeout_seconds",
 		},
 		{
+			name:    "gateway openai chat first output timeout below minimum",
+			mutate:  func(c *Config) { c.Gateway.OpenAIChatFirstOutputTimeoutSeconds = 29 },
+			wantErr: "gateway.openai_chat_first_output_timeout_seconds",
+		},
+		{
+			name:    "gateway openai chat first output timeout too large",
+			mutate:  func(c *Config) { c.Gateway.OpenAIChatFirstOutputTimeoutSeconds = 601 },
+			wantErr: "gateway.openai_chat_first_output_timeout_seconds",
+		},
+		{
 			name:    "gateway max idle conns",
 			mutate:  func(c *Config) { c.Gateway.MaxIdleConns = 0 },
 			wantErr: "gateway.max_idle_conns",
