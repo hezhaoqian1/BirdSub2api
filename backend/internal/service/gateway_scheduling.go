@@ -1232,6 +1232,13 @@ func (s *GatewayService) effortSensitiveExcludedIDs(ctx context.Context, request
 	if s.cfg == nil || !isEffortSensitiveClaude55Request(ctx, requestedModel) {
 		return nil
 	}
+	// Fable / Mythos 5.2 只有少数透传账号真正能出结果，而这些账号往往正是排除
+	// 名单里的账号（它们不认 effort）。按 effort 排除后，分组里只剩上游其实
+	// 没有该模型的账号，请求会直接 502。对这类模型优先保证可用性，不参与
+	// effort 排除；opus/sonnet/haiku 5.5 仍按名单排除。
+	if claude.IsFable52(requestedModel) || claude.IsMythos52(requestedModel) {
+		return nil
+	}
 	raw := strings.TrimSpace(s.cfg.Gateway.ClaudeDisabledThinkingExcludeAccountIDs)
 	if raw == "" {
 		return nil
