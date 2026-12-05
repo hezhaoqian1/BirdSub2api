@@ -226,7 +226,11 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
-	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
+	resp, firstOutputGuard, err := s.sendCCUpstreamRequestGuarded(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity, startTime, originalModel, upstreamModel)
+	if firstOutputGuard != nil {
+		// 守卫在流式处理内部按首个语义输出解除；这里兜底释放计时器与上游请求。
+		defer firstOutputGuard.Close()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +285,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	var result *OpenAIForwardResult
 	var forwardErr error
 	if clientStream {
-		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body))
+		result, forwardErr = s.streamRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime, len(body), firstOutputGuard)
 	} else {
 		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
@@ -350,6 +354,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	serviceTier *string,
 	startTime time.Time,
 	requestBodyLen int,
+	firstOutput *chatFirstOutputGuard,
 ) (*OpenAIForwardResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -425,6 +430,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 				if firstTokenMs == nil && !usageOnlyChunk {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
+					// 首个语义输出已到达：解除首字期限，长生成不再受限。
+					firstOutput.StopAfterFirstOutput()
 				}
 			}
 		}
@@ -505,6 +512,23 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),
 		)
+	}
+
+	// 首字期限触发：上游连上了却迟迟不发任何语义数据。尚未写出客户端字节时
+	// 换号重试（客户端完全无感）；已写出字节则只能报流读取错误。
+	if firstOutput.Fired() && firstTokenMs == nil {
+		logger.L().Warn("openai chat_completions raw: first output timeout",
+			zap.String("request_id", requestID),
+			zap.Int64("account_id", account.ID),
+			zap.String("upstream_model", upstreamModel),
+			zap.Duration("timeout", firstOutput.Timeout()),
+			zap.Bool("client_output_started", clientOutputStarted),
+		)
+		if !clientOutputStarted {
+			return nil, s.newOpenAIChatFirstOutputTimeoutError(c, account, startTime, originalModel, upstreamModel, firstOutput.Timeout(), "first_data_line", resp.Header)
+		}
+		recordOpenAIRawStreamTruncation(c, account, requestID, ErrOpenAIUpstreamStreamTruncated, "http_error")
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
 	}
 
 	// 客户端取消/断开后上游读失败与上游截断不可区分（取消会连带取消上游请求），

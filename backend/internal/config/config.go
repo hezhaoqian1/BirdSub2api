@@ -1079,6 +1079,11 @@ type GatewayConfig struct {
 	// OpenAIHighEffortFirstOutputTimeoutSeconds: high/xhigh/max 推理的首个语义输出超时（秒）。
 	// 0 表示回退到 OpenAIFirstOutputTimeoutSeconds。
 	OpenAIHighEffortFirstOutputTimeoutSeconds int `mapstructure:"openai_high_effort_first_output_timeout_seconds"`
+	// OpenAIChatFirstOutputTimeoutSeconds: 原生 Chat Completions 直转（raw CC 路径，
+	// 含 DeepSeek/Kimi/GLM 等 OpenAI 兼容供应商）的首次输出超时（秒），0 表示禁用。
+	// 两段式：先限制等待响应头，再限制首个语义 SSE 数据行；触发时尚未写出任何
+	// 客户端字节，可透明换号重试。
+	OpenAIChatFirstOutputTimeoutSeconds int `mapstructure:"openai_chat_first_output_timeout_seconds"`
 	// 请求体最大字节数，用于网关请求体大小限制
 	MaxBodySize int64 `mapstructure:"max_body_size"`
 	// RequestBodyMemoryBudgetBytes bounds buffered ingress allocations per instance; 0 disables it.
@@ -2548,6 +2553,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
+	viper.SetDefault("gateway.openai_chat_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.claude_disabled_thinking_exclude_account_ids", "")
 	viper.SetDefault("gateway.claude_disabled_thinking_first_text_timeout_seconds", 60)
 	viper.SetDefault("gateway.claude_disabled_thinking_stream_guard_disabled", false)
@@ -3530,6 +3536,10 @@ func (c *Config) Validate() error {
 	if c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 1800 ||
 		(c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIHighEffortFirstOutputTimeoutSeconds < 30) {
 		return fmt.Errorf("gateway.openai_high_effort_first_output_timeout_seconds must be 0 or between 30-1800 seconds")
+	}
+	if c.Gateway.OpenAIChatFirstOutputTimeoutSeconds < 0 || c.Gateway.OpenAIChatFirstOutputTimeoutSeconds > 600 ||
+		(c.Gateway.OpenAIChatFirstOutputTimeoutSeconds > 0 && c.Gateway.OpenAIChatFirstOutputTimeoutSeconds < 30) {
+		return fmt.Errorf("gateway.openai_chat_first_output_timeout_seconds must be 0 or between 30-600 seconds")
 	}
 	if c.Gateway.Live.MaxSessionDurationSeconds <= 0 {
 		c.Gateway.Live.MaxSessionDurationSeconds = 3600
