@@ -259,6 +259,17 @@ func TestEffortSensitiveExcludedIDs(t *testing.T) {
 		t.Fatalf("non-5.5 model must not be excluded, got %v", got)
 	}
 
+	// Fable/Mythos 5.2 只有排除名单里的账号能真正服务：按 effort 排除会让
+	// 分组里只剩上游没有该模型的账号，请求直接 502，所以这两个模型不参与排除。
+	for _, model := range []string{"claude-fable-5-2", "claude-mythos-5-2"} {
+		if got := svc.effortSensitiveExcludedIDs(ctx, model); got != nil {
+			t.Fatalf("%s must keep the full pool, got %v", model, got)
+		}
+		if got := svc.effortSensitiveExcludedIDs(disabledThinkingTestContext(true), model); got != nil {
+			t.Fatalf("disabled %s must keep the full pool, got %v", model, got)
+		}
+	}
+
 	empty := &GatewayService{cfg: &config.Config{}}
 	if got := empty.effortSensitiveExcludedIDs(ctx, "claude-opus-5-5"); got != nil {
 		t.Fatalf("empty config must yield nil, got %v", got)
