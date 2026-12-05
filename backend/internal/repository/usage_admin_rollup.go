@@ -333,24 +333,16 @@ func usageAdminRollupWhere(conditions []string) string {
 	return strings.Join(conditions, " AND ")
 }
 
-// withShiftedArgs moves $n placeholders to $n+shift, so a reader can put its own
-// args (dimension joins, extra filters) before the translated filter args.
-func withShiftedArgs(conditions []string, shift int) []string {
-	if shift == 0 || len(conditions) == 0 {
-		return conditions
-	}
-	out := make([]string, len(conditions))
-	for i, c := range conditions {
-		out[i] = shiftPlaceholders(c, shift)
-	}
-	return out
-}
-
+// shiftPlaceholders moves $n placeholders to $n+shift, so a reader can put its
+// own args (dimension joins, extra filters) before the translated filter args.
 func shiftPlaceholders(condition string, shift int) string {
+	if shift == 0 {
+		return condition
+	}
 	var b strings.Builder
 	for i := 0; i < len(condition); i++ {
 		if condition[i] != '$' {
-			b.WriteByte(condition[i])
+			_ = b.WriteByte(condition[i])
 			continue
 		}
 		j := i + 1
@@ -358,14 +350,14 @@ func shiftPlaceholders(condition string, shift int) string {
 			j++
 		}
 		if j == i+1 {
-			b.WriteByte(condition[i])
+			_ = b.WriteByte(condition[i])
 			continue
 		}
 		n := 0
 		for k := i + 1; k < j; k++ {
 			n = n*10 + int(condition[k]-'0')
 		}
-		b.WriteString(fmt.Sprintf("$%d", n+shift))
+		_, _ = fmt.Fprintf(&b, "$%d", n+shift)
 		i = j - 1
 	}
 	return b.String()
