@@ -396,6 +396,10 @@ func ProvideDashboardAggregationService(repo DashboardAggregationRepository, tim
 	if syncer, ok := repo.(UsageKeyRollupSyncer); ok {
 		StartUsageKeyRollupService(syncer, timingWheel, lockCache, db)
 	}
+	// Fork: hourly admin analytics rollup (dashboard + usage pages).
+	if syncer, ok := repo.(UsageAdminRollupSyncer); ok {
+		StartUsageAdminRollupService(syncer, timingWheel, lockCache, db)
+	}
 	return svc
 }
 
