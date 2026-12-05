@@ -129,5 +129,16 @@ func (s *OpenAIGatewayService) newOpenAIChatFirstOutputTimeoutError(
 		ResponseBody:             []byte(`{"error":{"type":"first_output_timeout","message":"Upstream produced no output before the deadline"}}`),
 		ResponseHeaders:          headers,
 		SafeToFailoverAfterWrite: true,
+		Reason:                   OpenAIFirstOutputTimeoutReason,
 	}
+}
+
+// OpenAIFirstOutputTimeoutReason 标记「上游迟迟不出首个语义输出」。handler 用它
+// 限制首字类换号的次数：一次换号是止损，多轮换号只会让客户等更久
+// （N 个账号 × 期限），所以与 Responses 路径一致，只允许换一次。
+const OpenAIFirstOutputTimeoutReason GatewayFailureReason = "openai_first_output_timeout"
+
+// IsOpenAIFirstOutputTimeout 报告该错误是否由首字期限触发。
+func (e *UpstreamFailoverError) IsOpenAIFirstOutputTimeout() bool {
+	return e != nil && e.Reason == OpenAIFirstOutputTimeoutReason
 }
