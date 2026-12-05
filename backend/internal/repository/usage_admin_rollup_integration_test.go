@@ -10,6 +10,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,13 +30,14 @@ func TestUsageAdminRollupMatchesRawUsageLogs(t *testing.T) {
 
 	t.Cleanup(func() {
 		cleanupCtx := context.Background()
-		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_logs WHERE user_id = ANY($1)`, []int64{userA.ID, userB.ID})
+		userIDs := pq.Array([]int64{userA.ID, userB.ID})
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_logs WHERE user_id = ANY($1)`, userIDs)
 		_, _ = integrationDB.ExecContext(cleanupCtx, `UPDATE usage_admin_rollup_state SET covered_from = NULL, closed_before = NULL WHERE id = 1`)
 		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_admin_hourly_rollups`)
 		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM usage_admin_rollup_dirty_hours`)
-		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM api_keys WHERE user_id = ANY($1)`, []int64{userA.ID, userB.ID})
-		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM users WHERE id = ANY($1)`, []int64{userA.ID, userB.ID})
-		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM accounts WHERE id = ANY($1)`, []int64{accountA.ID, accountB.ID})
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM api_keys WHERE user_id = ANY($1)`, userIDs)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM users WHERE id = ANY($1)`, userIDs)
+		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM accounts WHERE id = ANY($1)`, pq.Array([]int64{accountA.ID, accountB.ID}))
 		_, _ = integrationDB.ExecContext(cleanupCtx, `DELETE FROM groups WHERE id = $1`, group.ID)
 	})
 
@@ -95,9 +97,11 @@ func TestUsageAdminRollupMatchesRawUsageLogs(t *testing.T) {
 			INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, model, requested_model, upstream_model,
 				inbound_endpoint, upstream_endpoint, request_type, stream, billing_type, billing_mode, image_count,
 				upstream_model_mismatch, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-				total_cost, actual_cost, account_stats_cost, account_rate_multiplier, duration_ms, created_at)
+				total_cost, actual_cost, account_stats_cost, account_rate_multiplier, duration_ms, created_at,
+				image_size)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19,
-				$20, $21, $22, $23, $24, $25)
+				$20, $21, $22, $23, $24, $25,
+				CASE WHEN $14 > 0 THEN '1K' ELSE NULL END)
 			RETURNING id`,
 			r.user, r.key, r.account, r.groupID, r.model, r.requested, r.upstream,
 			r.inbound, r.upstreamEndpoint, r.requestType, r.stream, r.billingType, r.billingMode, r.imageCount,
