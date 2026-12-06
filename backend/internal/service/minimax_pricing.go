@@ -6,6 +6,9 @@ import "strings"
 func minimaxPricingModel(model string) string {
 	modelLower := strings.ToLower(strings.TrimSpace(model))
 	switch {
+	// M4 家族目前只有 MiniMax-M4 一个型号；未来同族新型号（如 -highspeed）先按 M4 计，避免无价卡按 $0 放行。
+	case strings.Contains(modelLower, "minimax-m4"):
+		return "minimax-m4"
 	case strings.Contains(modelLower, "minimax-m3.1-flash") || strings.Contains(modelLower, "minimax-m3-1-flash"):
 		return "minimax-m3.1-flash"
 	case strings.Contains(modelLower, "minimax-m3"):
@@ -28,7 +31,7 @@ func minimaxPricingModel(model string) string {
 
 // minimaxCNYCardModels lists every MiniMax fallback key; all carry CNY site cards.
 var minimaxCNYCardModels = []string{
-	"minimax-m3.1-flash", "minimax-m3",
+	"minimax-m4", "minimax-m3.1-flash", "minimax-m3",
 	"minimax-m2.7-highspeed", "minimax-m2.7",
 	"minimax-m2.5-highspeed", "minimax-m2.5", "minimax-m2.1", "minimax-m2",
 }
@@ -36,10 +39,14 @@ var minimaxCNYCardModels = []string{
 // minimaxDefaultPricing uses CNY list-price numbers as USD-denominated site credits.
 // ¥1 buys $1 credit; these are not converted platform.minimax.io USD prices.
 // Source (2026-10-29): https://platform.minimax.cn/docs/guides/pricing-paygo
+// M4 (2026-12-07): https://platform.minimaxi.com/docs/guides/pricing — ¥5 / ¥20 / 缓存读取 ¥0.3，
+// 单档（无长上下文分档、无 priority 档、未公布缓存写入价）。
 // M2.x rows are no longer on that page; they follow the official CNY table
 // mirrored at https://github.com/hkai-ai/LLM_OFFICIAL_DOCUMENTATION/blob/main/minimax/pricing.md
 func minimaxDefaultPricing(model string) *ModelPricing {
 	switch minimaxPricingModel(model) {
+	case "minimax-m4":
+		return &ModelPricing{InputPricePerToken: 5e-6, OutputPricePerToken: 20e-6, CacheReadPricePerToken: 0.3e-6}
 	case "minimax-m3.1-flash":
 		return &ModelPricing{InputPricePerToken: 1e-6, OutputPricePerToken: 4e-6, CacheReadPricePerToken: 0.1e-6}
 	// 永久五折后价格；>512K 输入整次按 2 倍计，priority 档为标准档 1.5 倍。

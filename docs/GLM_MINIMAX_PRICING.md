@@ -44,10 +44,12 @@ glm-5.3-prime 来自[阿里云百炼模型价格](https://help.aliyun.com/zh/mod
 ## MiniMax
 
 价格核对于 2026-10-29，来源：[MiniMax 按量计费](https://platform.minimax.cn/docs/guides/pricing-paygo)。
+M4 于 2026-12-07 按[定价概览](https://platform.minimaxi.com/docs/guides/pricing)补齐。
 M2.x 已不在该页面，按官方人民币价目的[文档镜像](https://github.com/hkai-ai/LLM_OFFICIAL_DOCUMENTATION/blob/main/minimax/pricing.md)计。
 
 | 模型 | 输入 / 百万 tokens | 输出 / 百万 tokens | 缓存读取 / 百万 tokens | 缓存写入 / 百万 tokens |
 | --- | ---: | ---: | ---: | ---: |
+| minimax-m4 | $5 | $20 | $0.3 | — |
 | minimax-m3.1-flash | $1 | $4 | $0.1 | — |
 | minimax-m3（输入 ≤512K） | $2.1 | $8.4 | $0.42 | — |
 | minimax-m2.7 | $2.1 | $8.4 | $0.42 | $2.625 |
@@ -59,7 +61,11 @@ M2.x 已不在该页面，按官方人民币价目的[文档镜像](https://gith
 
 - M3 为官方永久五折后的价格。输入超过 512,000 tokens 时整次按 2 倍计。
 - M3 的 `service_tier=priority` 档按官方 1.5 倍计：$3.15 / $12.6 / $0.63。
-- 官方未公布 M3 和 M3.1-Flash 的缓存写入价，暂不单独计费。
+- M4 官方只有一档：不分输入长度，也没有 priority 档。账号可以写 `MiniMax-M4` 或 `minimax/minimax-m4`，
+  大小写都行。名字里带 `minimax-m4` 的同族新型号，在补上自己的价卡之前先按 M4 计，不会按 $0 放行。
+- 官方未公布 M4、M3 和 M3.1-Flash 的缓存写入价，暂不单独计费。
+- 账号「获取模型」里加了新型号，要先确认这里有价卡再开放给客户。没有价卡的型号会按 $0 计费。
+  管理端可以用 `GET /api/v1/admin/channels/model-pricing?model=<型号>` 查，`found:false` 就是没有价卡。
 - minimax-m2.1、minimax-m2 已不在官方价目页。它们在国际站与 M2.5 同价，所以按 M2.5 计价。
 
 ## 生效范围
