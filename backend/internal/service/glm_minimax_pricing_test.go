@@ -40,7 +40,10 @@ func TestGLMMiniMaxCreditPricingOverridesRemoteUSD(t *testing.T) {
 			{"glm-4.7-flashx", 0.5, 3, 0.1},
 			{"glm-4.7-flash", 0, 0, 0},
 			{"glm-4.5-flash", 0, 0, 0},
+			{"MiniMax-M4", 5, 20, 0.3},
+			{"minimax/minimax-m4", 5, 20, 0.3},
 			{"minimax-m3.1-flash", 1, 4, 0.1},
+			{"MiniMax-M3.1-Flash", 1, 4, 0.1},
 			{"MiniMax-M3", 2.1, 8.4, 0.42},
 			{"minimax/minimax-m3", 2.1, 8.4, 0.42},
 			{"minimax-m2.7", 2.1, 8.4, 0.42},
@@ -150,6 +153,21 @@ func TestMiniMaxM3LongContextAndPriority(t *testing.T) {
 		require.InDelta(t, tc.output*2, long.OutputCost, 1e-9, tc.tier)
 		require.InDelta(t, 0.012001*tc.cache*2, long.CacheReadCost, 1e-9, tc.tier)
 	}
+}
+
+// M4 官方单档计价：超过 512K 也不翻倍（M3 才有长上下文档），且必须有价卡，不能按 $0 放行。
+func TestMiniMaxM4FlatPricingAboveM3LongContextThreshold(t *testing.T) {
+	bs := newTestBillingService()
+	require.Equal(t, "minimax-m4", minimaxPricingModel("MiniMax-M4"))
+	require.NotNil(t, minimaxDefaultPricing("MiniMax-M4"))
+	cost, err := bs.CalculateCost("MiniMax-M4", UsageTokens{
+		InputTokens: 100_000, CacheReadTokens: 800_000, OutputTokens: 1_000_000,
+	}, 0.4)
+	require.NoError(t, err)
+	require.InDelta(t, 0.1*5, cost.InputCost, 1e-9)
+	require.InDelta(t, 20, cost.OutputCost, 1e-9)
+	require.InDelta(t, 0.8*0.3, cost.CacheReadCost, 1e-9)
+	require.InDelta(t, (0.5+20+0.24)*0.4, cost.ActualCost, 1e-9)
 }
 
 func TestMiniMaxM2CacheWritePrice(t *testing.T) {
