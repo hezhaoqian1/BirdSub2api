@@ -39,17 +39,15 @@ This local copy serves as a fallback when the remote file cannot be downloaded d
 
 Gemini text-model additions were checked against Google's official model and
 [pricing documentation](https://ai.google.dev/gemini-api/docs/pricing) on 2026-10-15.
-The bundled catalog and billing fallbacks include Gemini 4 Argon ($2 input / $10
-output / $0.10 cached input per million tokens), Gemini 3.8/3.7/3.6 Flash
+The bundled catalog and billing fallbacks include Gemini 4 Argon ($4 input / $20
+output / $0.20 cached input per million tokens since 2026-12-01), Gemini 3.8/3.7/3.6 Flash
 ($0.75/$3.75/$0.075), and Gemini 3.5 Flash-Lite ($0.30/$2.50/$0.03).
 Gemini 3.7 is retained only as a billing compatibility entry: Google deprecated
 it and automatically routes its API requests to 3.8. It is not added to the
 recommended API model presets.
 These use USD rates, independently of the Kimi/DeepSeek credit convention above.
-Argon's and Carbon's introductory rates end on 2026-11-30 and double on
-2026-12-01. Billing applies that switch itself at the request's pricing time
-(`applyGemini4ArgonCarbonSchedule`, 2026-12-01 00:00 Pacific = 08:00 UTC), so the
-catalog and fallback cards here keep the promotional $2/$10/$0.10. The Flash
+Argon's and Carbon's introductory $2/$10/$0.10 rates ended on 2026-11-30; the
+catalog and fallback cards carry the $4/$20/$0.20 list rates (Priority 1.8x). The Flash
 promotional rates double on 2027-01-01. Refresh both the bundled catalog and
 hard-coded billing fallbacks at that date if remote pricing is unavailable.
 
