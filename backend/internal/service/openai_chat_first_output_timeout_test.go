@@ -23,8 +23,8 @@ import (
 // headerBlockingUpstream 模拟中继侧排队：既不返回响应头也不报错，直到请求
 // context 被取消（即首字守卫触发）。
 type headerBlockingUpstream struct {
-	mu    sync.Mutex
-	calls int
+	mu         sync.Mutex
+	calls      int
 	cancelSeen bool
 }
 

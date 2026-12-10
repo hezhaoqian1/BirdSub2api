@@ -14,10 +14,12 @@ func kimiPricingModel(model string) string {
 		return "kimi-k3"
 	}
 	// K3.1 Pro 与 kimi-k3 同样只认精确 ID（及 / 路径后缀）；高速版须先于标准版判定。
-	if kimiModelIDMatches(modelLower, "kimi-k3.1-pro-highspeed", "kimi-k3-1-pro-highspeed") {
+	// 裸 k3.1-pro / k3.1-pro-highspeed 是 Kimi Coding Plan 的 ID，与 k3 一样按人民币价卡计费
+	// （上游给它们的是美元官价参考卡）。
+	if kimiModelIDMatches(modelLower, "kimi-k3.1-pro-highspeed", "kimi-k3-1-pro-highspeed", "k3.1-pro-highspeed", "k3-1-pro-highspeed") {
 		return "kimi-k3.1-pro-highspeed"
 	}
-	if kimiModelIDMatches(modelLower, "kimi-k3.1-pro", "kimi-k3-1-pro") {
+	if kimiModelIDMatches(modelLower, "kimi-k3.1-pro", "kimi-k3-1-pro", "k3.1-pro", "k3-1-pro") {
 		return "kimi-k3.1-pro"
 	}
 	if strings.Contains(modelLower, "kimi-k2.7-code-highspeed") {

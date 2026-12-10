@@ -922,6 +922,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 	needModelReplace := originalModel != mappedModel
 	clientModel := compositeClientModel(ctx, "")
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
+	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
 	sawTerminalEvent := false
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
 	noopDeltaKeepaliveBlockIndex := -1
@@ -1118,6 +1119,103 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		return []string{block}, string(newData), usagePatch, nil
 	}
 
+	flushCarry := func() {
+		if clientDisconnected || toolNameRestorer == nil {
+			return
+		}
+		if guard.Active() {
+			if !guard.Committed() {
+				// 守卫仍在缓冲：客户端一个字节都没收到，carry 随缓冲一起放弃。
+				return
+			}
+			// 提交事件可能被还原器整段扣住，先回放守卫里尚未写出的缓冲，保证顺序。
+			if err := guard.WriteBlock(w, nil); err != nil {
+				clientDisconnected = true
+				return
+			}
+		}
+		if !c.Writer.Written() {
+			return
+		}
+		for _, rest := range toolNameRestorer.flush() {
+			block := "event: content_block_delta\ndata: " + string(rest) + "\n\n"
+			_, _ = io.WriteString(w, reverseToolNamesIfPresentString(c, block))
+		}
+		flusher.Flush()
+	}
+
+	markDisconnected := func() {
+		clientDisconnected = true
+		logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
+		// 不 break：客户端断开后仍需继续合并本事件及后续事件的 usage，
+		// 否则会漏计当前事件携带的 usage 导致少计费。后续写入由
+		// clientDisconnected 守卫跳过。
+	}
+
+	// writeGuardedBlock 经 disabled-thinking 守卫写出一个已还原的完整 SSE 块：
+	// 守卫提交前只缓冲不 flush，保持下游连接未提交以支持换号。
+	writeGuardedBlock := func(block []byte) {
+		if werr := guard.WriteBlock(w, block); werr != nil {
+			markDisconnected()
+			return
+		}
+		if !guard.Committed() {
+			return
+		}
+		flusher.Flush()
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
+	}
+
+	writeRestoredBlock := func(block string) {
+		if clientDisconnected {
+			return
+		}
+		if guard.Active() {
+			writeGuardedBlock([]byte(reverseToolNamesIfPresentString(c, block)))
+			return
+		}
+		if _, werr := io.WriteString(w, reverseToolNamesIfPresentString(c, block)); werr != nil {
+			markDisconnected()
+			return
+		}
+		flusher.Flush()
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
+	}
+
+	// writeRestoredParts 分三段写出被改写的块，不重建整块字符串。
+	writeRestoredParts := func(prefix string, ev []byte) {
+		if clientDisconnected {
+			return
+		}
+		if guard.Active() {
+			// 守卫按整块缓冲/回放：这里拼成完整块再交给守卫。
+			restored := reverseToolNamesIfPresent(c, ev)
+			block := make([]byte, 0, len(prefix)+len(restored)+2)
+			block = append(block, prefix...)
+			block = append(block, restored...)
+			block = append(block, "\n\n"...)
+			writeGuardedBlock(block)
+			return
+		}
+		if _, werr := io.WriteString(w, prefix); werr != nil {
+			markDisconnected()
+			return
+		}
+		if _, werr := w.Write(reverseToolNamesIfPresent(c, ev)); werr != nil {
+			markDisconnected()
+			return
+		}
+		if _, werr := io.WriteString(w, "\n\n"); werr != nil {
+			markDisconnected()
+			return
+		}
+		flusher.Flush()
+		lastDataAt = time.Now()
+		resetKeepaliveTimer()
+	}
+
 	for {
 		select {
 		case ev, ok := <-events:
@@ -1131,6 +1229,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
 				}
 				// 上游完成，返回结果
+				flushCarry()
 				if !sawTerminalEvent {
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, fmt.Errorf("stream usage incomplete: missing terminal event")
 				}
@@ -1141,6 +1240,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
 				}
 				if sawTerminalEvent {
+					flushCarry()
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: clientDisconnected}, nil
 				}
 				// 检测 context 取消（客户端断开会导致 context 取消，进而影响上游读取）
@@ -1154,6 +1254,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				// 客户端未断开，正常的错误处理
 				if errors.Is(ev.err, bufio.ErrTooLong) {
 					logger.LegacyPrintf("service.gateway", "SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, ev.err)
+					flushCarry()
 					sendErrorEvent("response_too_large", fmt.Sprintf("upstream SSE line exceeded %d bytes", maxLineSize))
 					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, ev.err
 				}
@@ -1179,6 +1280,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 						RetryableOnSameAccount: true,
 					}
 				}
+				flushCarry()
 				sendErrorEvent("stream_read_error", disconnectMsg)
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream read error: %w", ev.err)
 			}
@@ -1197,37 +1299,57 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 					if clientDisconnected {
 						return &streamingResult{usage: usage, firstTokenMs: firstTokenMs, clientDisconnect: true}, nil
 					}
+					flushCarry()
 					return nil, err
 				}
 
+				// usage 与首 token 时间按原事件算一次，还原器可能把这一事件拆成多个块或整段扣住。
 				if data != "" {
+					// 先让守卫看到本事件：首段正文会提交守卫，随后写出时回放缓冲。
 					guard.ObserveSSEData(data)
+					if firstTokenMs == nil && data != "[DONE]" {
+						ms := int(time.Since(startTime).Milliseconds())
+						firstTokenMs = &ms
+					}
+					if usagePatch != nil {
+						mergeSSEUsagePatch(usage, usagePatch)
+					}
 				}
 
-				for _, block := range outputBlocks {
-					if !clientDisconnected {
-						restored := reverseToolNamesIfPresentString(c, block)
-						if werr := guard.WriteBlock(w, []byte(restored)); werr != nil {
-							clientDisconnected = true
-							logger.LegacyPrintf("service.gateway", "Client disconnected during streaming, continuing to drain upstream for billing")
-							// 不 break：客户端断开后仍需继续合并本事件及后续事件的 usage，
-							// 否则会漏计当前事件携带的 usage 导致少计费。后续写入由
-							// clientDisconnected 守卫跳过。
-						} else if guard.Active() && !guard.Committed() {
-							// 守卫缓冲中：不 flush，保持连接未提交以支持换号。
-						} else {
-							flusher.Flush()
-							lastDataAt = time.Now()
-							resetKeepaliveTimer()
-						}
+				if toolNameRestorer == nil {
+					for _, block := range outputBlocks {
+						writeRestoredBlock(block)
 					}
-					if data != "" {
-						if firstTokenMs == nil && data != "[DONE]" {
-							ms := int(time.Since(startTime).Milliseconds())
-							firstTokenMs = &ms
+				} else {
+					for _, block := range outputBlocks {
+						dataAt := strings.Index(block, "data:")
+						if dataAt < 0 {
+							writeRestoredBlock(block)
+							continue
 						}
-						if usagePatch != nil {
-							mergeSSEUsagePatch(usage, usagePatch)
+						start := dataAt + len("data:")
+						if start < len(block) && block[start] == ' ' {
+							start++
+						}
+						end := len(block) - len("\n\n")
+						if end < start {
+							end = len(block)
+						}
+						payload := streamEventBytes(block[start:end])
+						var restored [2][]byte
+						n := toolNameRestorer.restoreInto(payload, &restored)
+						for i, ev := range restored[:n] {
+							if i == n-1 && bytes.Equal(ev, payload) {
+								writeRestoredBlock(block)
+								continue
+							}
+							prefix := block[:start]
+							if i == 0 && n == 2 {
+								// out[0] 是按约定补发的 carry，永远是 content_block_delta；
+								// 原事件（stop 或别的 delta）的 event 行不能套在它上面。
+								prefix = "event: content_block_delta\ndata: "
+							}
+							writeRestoredParts(prefix, ev)
 						}
 					}
 				}
@@ -1252,6 +1374,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			if guard.Active() && !guard.Committed() {
 				return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, guard.EmptyOutputFailoverError(account.ID, originalModel)
 			}
+			flushCarry()
 			sendErrorEvent("stream_timeout", fmt.Sprintf("upstream stream idle for %s", streamInterval))
 			return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, fmt.Errorf("stream data interval timeout")
 
@@ -1354,6 +1477,12 @@ func (s *GatewayService) extractSSEUsagePatch(event map[string]any) *sseUsagePat
 			patch.hasCacheReadInput = true
 		}
 		applyAnthropicCacheReadAliases(patch, usageObj)
+		// message_start 可能已带非零 output_tokens；流在 message_delta 前中断时它是
+		// 唯一已观测到的输出用量。message_delta 的 output_tokens 是累计值，后续覆盖即可。
+		if v, ok := parseSSEUsageInt(usageObj["output_tokens"]); ok && v > 0 {
+			patch.outputTokens = v
+			patch.hasOutputTokens = true
+		}
 		if cc, ok := usageObj["cache_creation"].(map[string]any); ok {
 			if v, exists := parseSSEUsageInt(cc["ephemeral_5m_input_tokens"]); exists {
 				patch.cacheCreation5mTokens = v
