@@ -244,8 +244,10 @@ func TestGatewayServiceRecordUsage_HostedModelAccountsBillByUpstreamModel(t *tes
 		upstreamModel string
 		wantCost      float64
 	}{
-		{"ollama_cloud mapped", &Account{ID: 701, Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey}, "glm-5.3", 1000*1e-6 + 100*2e-6},
-		{"cn provider mapped", &Account{ID: 702, Platform: PlatformZhipu, Type: AccountTypeAPIKey}, "glm-5.3", 1000*1e-6 + 100*2e-6},
+		// Fork: glm-5.3 bills at the fork's CNY default card (¥8/¥28 per MTok as USD credit),
+		// which overrides the catalog rate; it still proves billing by the upstream model.
+		{"ollama_cloud mapped", &Account{ID: 701, Platform: PlatformOllamaCloud, Type: AccountTypeAPIKey}, "glm-5.3", 1000*8e-6 + 100*28e-6},
+		{"cn provider mapped", &Account{ID: 702, Platform: PlatformZhipu, Type: AccountTypeAPIKey}, "glm-5.3", 1000*8e-6 + 100*28e-6},
 		{"cn provider unmapped claude", &Account{ID: 703, Platform: PlatformKimi, Type: AccountTypeAPIKey}, "claude-sonnet-4-5", 0},
 		{"anthropic keeps requested model", &Account{ID: 704, Platform: PlatformAnthropic, Type: AccountTypeAPIKey}, "glm-5.3", 1000*3e-6 + 100*15e-6},
 	}

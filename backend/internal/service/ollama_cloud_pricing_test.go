@@ -51,22 +51,22 @@ func TestGetModelPricing_OllamaCloudRealModelList(t *testing.T) {
 		{"nemotron-3-super", "literal", 0.015e-6, 0.60e-6},
 		{"nemotron-3-nano:30b", "literal", 0.06e-6, 0.24e-6},
 		{"nemotron-3-ultra", "literal", 0.10e-6, 3.00e-6},
-		// --- 与别家同名、复用既有条目的 12 款（本批不改其数值） ---
-		{"glm-5.1", "literal", 1.4e-6, 4.4e-6},
-		{"glm-5.2", "literal", 1.4e-6, 4.4e-6},
-		{"glm-5.3", "literal", 1.4e-6, 4.4e-6},
-		{"glm-5.3-flash", "literal", 0.15e-6, 0.5e-6},
-		{"kimi-k3", "literal", 3e-6, 15e-6},
-		{"kimi-k2.6", "literal", 0.95e-6, 4e-6},
-		// 已知误配：kimi-k2.7-code 经 Contains("kimi-k2") 落 kimi-k2 卡，
-		// 与 Ollama 实收不符 —— 全局按名计费的独立议题，此处仅钉现状防漂移。
-		{"kimi-k2.7-code", "family", 0.56e-6, 2.24e-6},
-		{"minimax-m2.7", "literal", 0.30e-6, 1.20e-6},
-		{"minimax-m3", "literal", 0.60e-6, 2.40e-6},
-		{"deepseek-v4.1-flash", "family", 0.15e-6, 0.60e-6}, // HasPrefix("deepseek-") 兜底，恰好同价
+		// --- 与别家同名、复用既有条目的 12 款 ---
+		// Fork: GLM / Kimi / MiniMax / DeepSeek bill at the fork's CNY default card
+		// (¥1 buys $1 credit, applyModelSpecificPricingPolicyEx), not upstream's USD rates.
+		{"glm-5.1", "fork-cny", 6e-6, 24e-6},
+		{"glm-5.2", "fork-cny", 8e-6, 28e-6},
+		{"glm-5.3", "fork-cny", 8e-6, 28e-6},
+		{"glm-5.3-flash", "fork-cny", 0.8e-6, 2.8e-6},
+		{"kimi-k3", "fork-cny", 20e-6, 100e-6},
+		{"kimi-k2.6", "fork-cny", 6.5e-6, 27e-6},
+		{"kimi-k2.7-code", "fork-cny", 6.5e-6, 27e-6},
+		{"minimax-m2.7", "fork-cny", 2.1e-6, 8.4e-6},
+		{"minimax-m3", "fork-cny", 2.1e-6, 8.4e-6},
+		{"deepseek-v4.1-flash", "fork-cny", 1e-6, 4e-6},
 		// 带 tag 名经既有子串规则命中（tag 透明包含，未剥 tag）。
-		{"deepseek-v4-flash:0731", "family", 0.15e-6, 0.60e-6},
-		{"deepseek-v4-pro:0813", "family", 0.66e-6, 1.98e-6},
+		{"deepseek-v4-flash:0731", "fork-cny", 1e-6, 4e-6},
+		{"deepseek-v4-pro:0813", "fork-cny", 4.5e-6, 13.5e-6},
 		// --- 仓库测试里出现过的真实 "-cloud" 变体形态（前缀/子串规则一并覆盖） ---
 		{"gpt-oss:120b-cloud", "literal", 0.15e-6, 0.60e-6},
 		{"gemma4:31b-cloud", "literal", 0.14e-6, 0.40e-6},
@@ -248,8 +248,9 @@ func TestChannelPricing_TagStripMustNotMatchUnrelated(t *testing.T) {
 	require.NotEqual(t, PricingSourceChannel, resolved.Source,
 		"stripped lookup must not match an unrelated channel pricing entry")
 	require.NotNil(t, resolved.BasePricing)
-	require.InDelta(t, 0.15e-6, resolved.BasePricing.InputPricePerToken, 1e-12,
-		"should land on the official deepseek-v4-flash fallback card")
+	// Fork: the DeepSeek default card is the CNY card (¥1 buys $1 credit).
+	require.InDelta(t, 1e-6, resolved.BasePricing.InputPricePerToken, 1e-12,
+		"should land on the deepseek-v4-flash default card")
 }
 
 // TestApplyChannelOverrides_TaggedModelInheritsLookup B2-① 第 4 条：渠道覆盖
@@ -333,7 +334,7 @@ func TestMatchGroupModelPricing_BedrockDoubleKey(t *testing.T) {
 // deepseek-v4-flash 低谷卡）。
 func TestOllamaTaggedModelPricingConsistentAcrossSources(t *testing.T) {
 	const model = "deepseek-v4-flash:0731"
-	const tierInput = 0.15e-6
+	const tierInput = 1e-6 // Fork: deepseek-v4-flash CNY default card
 	groupID := int64(892)
 	bs := newTestBillingService()
 
@@ -344,7 +345,7 @@ func TestOllamaTaggedModelPricingConsistentAcrossSources(t *testing.T) {
 
 	// 渠道价（剥 tag 命中）
 	cs := newChannelServiceWithPricings(groupID, []ChannelModelPricing{
-		tokenPricingForModels([]string{"deepseek-v4-flash"}, 0.15),
+		tokenPricingForModels([]string{"deepseek-v4-flash"}, 1),
 	})
 	resolver := NewModelPricingResolver(cs, bs)
 	chResolved := resolver.Resolve(context.Background(), PricingInput{Model: model, GroupID: &groupID})
@@ -353,7 +354,7 @@ func TestOllamaTaggedModelPricingConsistentAcrossSources(t *testing.T) {
 
 	// 分组价（剥 tag exact 命中）
 	group := &Group{ModelPricing: []ChannelModelPricing{
-		tokenPricingForModels([]string{"deepseek-v4-flash"}, 0.15),
+		tokenPricingForModels([]string{"deepseek-v4-flash"}, 1),
 	}}
 	gp := matchGroupModelPricing(group, model)
 	require.NotNil(t, gp)

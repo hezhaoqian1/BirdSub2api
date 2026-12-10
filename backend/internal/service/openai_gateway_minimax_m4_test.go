@@ -62,9 +62,11 @@ func TestMiniMaxM4ResponsesStreamRecordsMaxAndBillsTokens(t *testing.T) {
 	assert.Equal(t, 400, log.InputTokens)
 	assert.Equal(t, 300, log.OutputTokens)
 	assert.Equal(t, 800, log.CacheReadTokens)
-	assert.InDelta(t, 0.00032, log.InputCost, 1e-12)
-	assert.InDelta(t, 0.00093, log.OutputCost, 1e-12)
-	assert.InDelta(t, 0.00004, log.CacheReadCost, 1e-12)
-	assert.InDelta(t, 0.00129, log.ActualCost, 1e-12)
-	assert.InDelta(t, 0.00129, billingRepo.lastCmd.BalanceCost, 1e-12)
+	// Fork: MiniMax bills at the CNY card as USD credit (¥1 buys $1; M4 ¥5/¥20/¥0.3
+	// per MTok, see minimax_pricing.go), not upstream's $0.80/$3.10/$0.05.
+	assert.InDelta(t, 0.002, log.InputCost, 1e-12)
+	assert.InDelta(t, 0.006, log.OutputCost, 1e-12)
+	assert.InDelta(t, 0.00024, log.CacheReadCost, 1e-12)
+	assert.InDelta(t, 0.00824, log.ActualCost, 1e-12)
+	assert.InDelta(t, 0.00824, billingRepo.lastCmd.BalanceCost, 1e-12)
 }

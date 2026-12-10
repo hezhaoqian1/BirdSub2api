@@ -13,7 +13,9 @@ import (
 )
 
 func TestForwardAsChatCompletions_TopLevelAutoCache(t *testing.T) {
-	t.Run("api key claude model injects top-level ephemeral cache_control", func(t *testing.T) {
+	// Fork: Anthropic API-key accounts keep the block-level breakpoints from
+	// gateway_converted_cache_breakpoints.go instead of top-level auto caching.
+	t.Run("anthropic api key claude model gets fork block breakpoints, not top-level", func(t *testing.T) {
 		body := []byte(`{"model":"claude-opus-5-5","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hi"}],"stream":true}`)
 		upstream := chatMetaStreamUpstream()
 		svc := &GatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
@@ -27,7 +29,9 @@ func TestForwardAsChatCompletions_TopLevelAutoCache(t *testing.T) {
 		_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(body), account, body, nil)
 		require.NoError(t, err)
 		require.NotEmpty(t, upstream.lastBody)
-		require.Equal(t, `{"type":"ephemeral"}`, gjson.GetBytes(upstream.lastBody, "cache_control").Raw, string(upstream.lastBody))
+		require.False(t, gjson.GetBytes(upstream.lastBody, "cache_control").Exists(), string(upstream.lastBody))
+		require.Equal(t, "ephemeral", gjson.GetBytes(upstream.lastBody, "system.0.cache_control.type").String(), string(upstream.lastBody))
+		require.Equal(t, "ephemeral", gjson.GetBytes(upstream.lastBody, "messages.0.content.0.cache_control.type").String(), string(upstream.lastBody))
 	})
 
 	t.Run("api key preserves explicit client top-level cache_control", func(t *testing.T) {
@@ -63,6 +67,7 @@ func TestForwardAsChatCompletions_TopLevelAutoCache(t *testing.T) {
 				_, err := svc.ForwardAsChatCompletions(context.Background(), chatMetaContext(body), account, body, nil)
 				require.NoError(t, err)
 				require.False(t, gjson.GetBytes(upstream.lastBody, "cache_control").Exists(), string(upstream.lastBody))
+				require.NotContains(t, string(upstream.lastBody), "cache_control", "fork block breakpoints must honour the opt-out too")
 			})
 		}
 	})

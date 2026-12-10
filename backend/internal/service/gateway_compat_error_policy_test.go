@@ -82,7 +82,9 @@ func TestAnthropicCompatAccountErrorPolicy(t *testing.T) {
 		},
 		{name: "request error", status: http.StatusBadRequest},
 		{name: "not found keeps request-level status", status: http.StatusNotFound},
-		{name: "payload too large keeps request-level status", status: http.StatusRequestEntityTooLarge},
+		// Fork (PR #88): a body-size 413 fails over to an account with a higher limit,
+		// without same-account retry or account side effects (request_body_too_large_failover.go).
+		{name: "payload too large fails over to another account", status: http.StatusRequestEntityTooLarge, wantFailover: true},
 		{name: "unprocessable keeps request-level status", status: http.StatusUnprocessableEntity},
 		{name: "default server failover", status: http.StatusInternalServerError, wantFailover: true},
 	} {

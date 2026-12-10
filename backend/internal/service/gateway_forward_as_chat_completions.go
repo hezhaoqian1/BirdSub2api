@@ -85,8 +85,17 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	anthropicReq.Stream = true
 	reqStream := true
 
-	// 4. Enable top-level automatic prompt caching for Claude API-key upstreams
-	applyChatCompletionsAnthropicAutoCache(account, mappedModel, body, anthropicReq)
+	// 4. Enable top-level automatic prompt caching for Claude API-key upstreams.
+	// Fork: Anthropic API-key accounts get block-level breakpoints in step 6.5
+	// instead (relays such as hikari honour explicit breakpoints but never
+	// auto-cache). Upstream's top-level cache_control runs where those
+	// breakpoints do not apply, or when the client set cache_control itself
+	// (an object keeps it, null/false opts out of both).
+	forkCacheBreakpoints := !gjson.GetBytes(body, "cache_control").Exists() &&
+		shouldApplyConvertedCacheBreakpoints(account, mappedModel)
+	if !forkCacheBreakpoints {
+		applyChatCompletionsAnthropicAutoCache(account, mappedModel, body, anthropicReq)
+	}
 
 	logger.L().Debug("gateway forward_as_chat_completions: model mapping applied",
 		zap.Int64("account_id", account.ID),
@@ -119,7 +128,9 @@ func (s *GatewayService) ForwardAsChatCompletions(
 
 	// 6.5 API Key 账号：转换出的请求体不带任何缓存断点，自动补齐，否则上游每次都按全价输入计费
 	// （见 gateway_converted_cache_breakpoints.go）。
-	anthropicBody = applyConvertedCacheBreakpointsForAccount(account, anthropicBody, mappedModel)
+	if forkCacheBreakpoints {
+		anthropicBody = applyConvertedCacheBreakpoints(anthropicBody)
+	}
 
 	// 7. Enforce cache_control block limit
 	anthropicBody = enforceCacheControlLimit(anthropicBody)
