@@ -37,6 +37,9 @@ func normalizeKnownOpenAICodexModel(model string) string {
 		}
 	}
 
+	if base := openai.GPT63ModelID(normalized); base != "" {
+		return base
+	}
 	if base := openai.GPT62ModelID(normalized); base != "" {
 		return base
 	}
@@ -119,14 +122,8 @@ func isOpenAIGPT56Model(model string) bool {
 	return false
 }
 
-func isOpenAIGPT6EffortSuffix(suffix string) bool {
-	switch strings.ToLower(strings.TrimSpace(suffix)) {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
-		return true
-	default:
-		return false
-	}
-}
+// isOpenAIGPT6EffortSuffix lives in openai_compat_model.go (upstream GPT-6.3
+// added the same helper there); callers here pass canonicalized suffixes.
 
 func isOpenAIGPT6SolLunaEffortSuffix(suffix string) bool {
 	switch strings.ToLower(strings.TrimSpace(suffix)) {
@@ -223,5 +220,5 @@ func firstUsageBillingModel(candidates []string) string {
 }
 
 func isOpenAIGPT6Model(model string) bool {
-	return openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
+	return openai.GPT63ModelID(model) != "" || openai.GPT62ModelID(model) != "" || openai.IsGPT61TerraModelSpelling(model) || isOpenAIGPT6AstraModel(model) || openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model)
 }
