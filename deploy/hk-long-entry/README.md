@@ -4,6 +4,8 @@
 
 HAProxy 每 30 秒刷新上游解析，双向空闲上限为 2 小时。网关和模型本身的超时仍然有效。TCP Proxy 不提供原始客户端 IP，使用 IP 白名单的 key 仍然受限。香港机是单点，需关注续费、带宽、流量和证书到期时间。
 
+[告警方案与验收](ALERTS.md)
+
 ## 首次部署或更换 VPS
 
 1. 在 Debian 上安装 `haproxy`、`curl`、`python3`，核对 SSH 主机指纹。示例模板适用于独立 HAProxy 服务，已有其他站点时请合并配置。备份 `/etc/haproxy/haproxy.cfg`。
