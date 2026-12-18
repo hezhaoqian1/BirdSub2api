@@ -37,7 +37,7 @@ for name, sid in sorted(svcs.items()):
         'start_command': (s.get('deploy') or {}).get('startCommand'),
         'tcp_proxies': tcp_proxies('old', sid), 'egress': sorted(e['ipv4'] for e in egress),
         'domains': domains('old', sid), 'limits': limits,
-        'deployment': {'status': dep.get('status'), 'commit': ((dep.get('meta') or {}).get('commitHash') or '')[:12],
+        'deployment': {'status': dep.get('status'), 'commit': ((dep.get('meta') or {}).get('commitHash') or ''),
                        'instances': [i['status'] for i in dep.get('instances') or []]},
     }
     img = item['image']

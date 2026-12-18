@@ -1,5 +1,6 @@
 {
   "env_name": "production",
+  "ssh_identity": {"old": "~/.ssh/<old-key>", "new": "~/.ssh/<new-key>"},
   "region": "asia-southeast1-eqsg3a",
   "old": {"project_id": "<旧项目 ID>", "env_id": "<旧 production 环境 ID>"},
   "new": {"workspace_id": "<新工作区 ID>", "project_name": "fearless-luck", "project_id": null, "env_id": null},
@@ -13,24 +14,27 @@
   },
   "long_entry": {
     "service": "caddy-long", "source_dir": "deploy/railway-long-entry",
-    "dns_record": "api.birdbirdapi.com", "cf_zone": "birdbirdapi.com"
+    "dns_record": "api.birdbirdapi.com", "public_port": 30373,
+    "relay_ipv4": "<香港转发机公网 IPv4>",
+    "ssh_key": "~/.ssh/hk_box_ed25519", "ssh_known_hosts": "~/.ssh/known_hosts_birdapi_hk"
   },
   "apps": {
     "tl": {"service": "通联专属", "mysql": "通联MySQL", "port": 8000,
-           "service_domain": "datayes.up.railway.app", "custom_domain": "datayes.coincoin.ai"},
+           "service_domain": "datayes.up.railway.app", "custom_domain": null},
     "zz": {"service": "coincoin-proxy", "mysql": "中转站MySQL", "port": 8000,
-           "service_domain": "clawfather.up.railway.app", "custom_domain": "coincoin.ai"}
+           "service_domain": "clawfather.up.railway.app", "custom_domain": null}
   },
-  "mysql_window_tables": {"coincoin_billing_ledger": "created_at", "coincoin_image_jobs": "updated_at"},
-  "mysql_background_tables": {"coincoin_request_logs": "created_at"},
+  "mysql_window_tables": {"coincoin_billing_ledger": "created_at", "coincoin_image_jobs": "updated_at", "coincoin_request_logs": "created_at"},
+  "mysql_background_tables": {},
   "mysql_window_margin_hours": 12,
 
   "cf_token_env_for_custom_domains": "CF_TOKEN_COINCOIN",
   "check_urls": [
     "https://birdapi.up.railway.app/health",
-    "https://coincoin.ai/",
+    "https://birdapi.ai/health",
+    "https://api.birdapi.ai/health",
+    "https://hk.birdapi.ai/health",
     "https://clawfather.up.railway.app/",
-    "https://datayes.coincoin.ai/",
     "https://datayes.up.railway.app/"
   ]
 }

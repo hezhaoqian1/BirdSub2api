@@ -1,8 +1,9 @@
 """Phase D1: gateway cutover (~2 min of downtime on 10-29).
 stop old gateway -> wait for old PG app connections to drain -> new PG replays up to the old final LSN
--> pg_promote -> new Redis REPLICAOF NO ONE -> start new gateway -> move the domain.
-If the new gateway does not become healthy, the old one is redeployed (old DB was never touched)."""
+-> encrypted Redis snapshot -> pg_promote -> start new gateway -> move the domain.
+After promotion the new DB may have writes. Never reactivate the old gateway automatically."""
 from lib import *
+from redis_snapshot import snapshot, check_target
 
 M = load('map.json')
 gw = CFG['gateway']
@@ -13,11 +14,16 @@ state = ssh('new', gw['postgres'], f'{PSQL} -c "SELECT pg_is_in_recovery(), (SEL
 log('new PG:', state)
 if 't|streaming' not in state:
     sys.exit('new Postgres is not a streaming standby - run 03_status.py and fix first')
-new_before = deployments('new', NEW, 1)[0]['id']
+sha, live_id = preflight_app(gw['service'], OLD, NEW)
+
+pg_volume = next(v for v in M['vol'].values() if v['service'] == gw['postgres'])
+if env_config('new')['volumes'][pg_volume['new']]['sizeMB'] != pg_volume['sizeMB']:
+    sys.exit('restore production Postgres volume size before stopping the old gateway')
+check_target()
 
 # 1. stop old gateway (verified)
-old_dep = stop_app('old', OLD)
-save('cutover_gateway.json', {'old_deployment': old_dep['id']})
+old_dep = stop_app('old', OLD, expected_id=live_id)
+save('cutover_gateway.json', {'old_deployment': old_dep['id'], 'sha': sha})
 
 # 2. drain + sync point
 for _ in range(20):
@@ -27,6 +33,8 @@ for _ in range(20):
     if n == '0':
         break
     time.sleep(3)
+else:
+    sys.exit('old PG still has remote clients, do not promote the new DB')
 lsn = ssh('old', gw['postgres'], f'{PSQL} -c "SELECT pg_current_wal_lsn()"').splitlines()[-1].strip()
 log('old final LSN', lsn)
 for _ in range(30):
@@ -38,18 +46,20 @@ for _ in range(30):
 else:
     sys.exit('standby did not catch up. Old gateway is STOPPED: investigate, or roll back with deploymentRedeploy of ' + old_dep['id'])
 
+# Snapshot exactly once after the last old writer has stopped. Refuse non-empty targets.
+snapshot(apply=True)
+
 # 3. promote
-log('promote:', ssh('new', gw['postgres'], f'{PSQL} -c "SELECT pg_promote(true, 60)" -c "SELECT pg_is_in_recovery()"').replace('\n', ' '))
-log('redis:', ssh('new', gw['redis'], 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning REPLICAOF NO ONE').replace('\n', ' '))
+promoted = ssh('new', gw['postgres'], f'{PSQL} -v ON_ERROR_STOP=1 -c "SELECT pg_promote(true, 60)" -c "SELECT pg_is_in_recovery()"')
+if promoted.splitlines()[-2:] != ['t', 'f']:
+    sys.exit('could not confirm promotion; both gateways must remain stopped')
+log('new PG promoted')
 
 # 4. start the new gateway for real (config change -> cached build, ~40s)
-commit_patch('new', {'services': {NEW: {'deploy': {'startCommand': None, 'healthcheckPath': gw['healthcheck_path'],
-                                                   'healthcheckTimeout': gw['healthcheck_timeout']}}}}, 'cutover: start gateway')
-d = wait_new_deployment('new', NEW, new_before)
+d = start_pinned_app(gw['service'], sha, NEW, {'startCommand': None, 'healthcheckPath': gw['healthcheck_path'],
+                                                 'healthcheckTimeout': gw['healthcheck_timeout']})
 if d['status'] != 'SUCCESS':
-    log('NEW GATEWAY NOT HEALTHY -> rolling back to the old gateway')
-    log(gql('old', 'mutation($id:String!){ deploymentRedeploy(id:$id, usePreviousImageTag:true){ id status } }', {'id': old_dep['id']}))
-    sys.exit('rolled back; the old DB was not modified')
+    sys.exit('new gateway failed after promotion; check writes before any rollback')
 
 # 5. domain
 move_service_domain(OLD, NEW, M['temp_domains'][gw['service']], gw['domain'], gw['port'])
@@ -59,6 +69,9 @@ for _ in range(30):  # the edge returns 404 for ~20-30s after the rename
     if st == 200:
         break
     time.sleep(3)
+
+else:
+    sys.exit('new primary domain not healthy, check routing before continuing')
 
 # 6. the old gateway must never come back on a push (it would write to the old DB)
 gql('old', 'mutation($id:String!){ serviceDisconnect(id:$id){ id } }', {'id': OLD})

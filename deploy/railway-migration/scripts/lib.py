@@ -116,6 +116,8 @@ def commit_patch(side, patch, message, skip_deploys=False):
         p = p['environmentPatches']['edges'][0]['node']
         if p['message'] == message and p['status'] in ('COMMITTED', 'FAILED'):
             break
+    else:
+        raise TimeoutError(f'patch "{message}" was not confirmed')
     if p['status'] == 'FAILED':
         raise RuntimeError(f'patch "{message}" failed: {p["lastAppliedError"]}')
     return p
@@ -125,14 +127,19 @@ def ssh(side, service, script, timeout=180):
     """Run a shell script inside a service container. The script is shipped base64-encoded so
     nothing needs shell quoting."""
     env = dict(os.environ)
-    env.pop('RAILWAY_API_TOKEN', None)
+    for name in ('RAILWAY_API_TOKEN', 'RAILWAY_TOKEN', 'OLD_RAILWAY_TOKEN', 'NEW_RAILWAY_TOKEN'):
+        env.pop(name, None)
     if side == 'new' or os.environ.get('OLD_RAILWAY_TOKEN'):
         env['RAILWAY_API_TOKEN'] = token(side)
     b = base64.b64encode(script.encode()).decode()
-    r = subprocess.run([RAILWAY_CLI, 'ssh', '-p', ids(side)[0], '-s', service, '-e', CFG.get('env_name', 'production'),
-                        '--', 'sh', '-c', f'echo {b} | base64 -d > /tmp/mig.sh && sh /tmp/mig.sh'],
+    identity = (CFG.get('ssh_identity') or {}).get(side)
+    key_options = ['-i', os.path.expanduser(identity)] if identity else []
+    r = subprocess.run([RAILWAY_CLI, 'ssh', *key_options, '-p', ids(side)[0], '-s', service, '-e', CFG.get('env_name', 'production'),
+                        '--', 'sh', '-c', f'echo {b} | base64 -d | sh -e'],
                        capture_output=True, text=True, encoding='utf-8', errors='replace', env=env, timeout=timeout)
-    return '\n'.join(l for l in (r.stdout + r.stderr).splitlines() if 'Using SSH key' not in l).strip()
+    if r.returncode:
+        raise RuntimeError(f'railway ssh {side} {service} exited {r.returncode}')
+    return r.stdout.strip()
 
 
 def script(name):
@@ -158,10 +165,12 @@ def http(method, url, body=None, headers=None, timeout=150):
         return 0, str(e), time.time() - t
 
 
-def stop_app(side, service_id, wait=40):
+def stop_app(side, service_id, wait=40, expected_id=None):
     """Stop the live deployment and make sure its instances really exit. On 10-29 deploymentStop
     returned true for coincoin-proxy but the container kept running, so fall back to deploymentRemove."""
     dep = [d for d in deployments(side, service_id, 3) if d['status'] == 'SUCCESS'][0]
+    if expected_id and dep['id'] != expected_id:
+        raise RuntimeError('live deployment changed during preflight')
     gql(side, 'mutation($id:String!){ deploymentStop(id:$id) }', {'id': dep['id']})
     for mutation in ('deploymentStop', 'deploymentRemove'):
         if mutation == 'deploymentRemove':
@@ -169,12 +178,63 @@ def stop_app(side, service_id, wait=40):
             gql(side, 'mutation($id:String!){ deploymentRemove(id:$id) }', {'id': dep['id']})
         for _ in range(wait // 5):
             time.sleep(5)
-            cur = deployments(side, service_id, 1)[0]
-            states = [i['status'] for i in cur['instances']]
-            if all(s != 'RUNNING' for s in states):
+            recent = deployments(side, service_id, 4)
+            states = [i['status'] for d in recent for i in d['instances']]
+            if all(s in ('REMOVED', 'STOPPED', 'EXITED', 'COMPLETED', 'CRASHED', 'FAILED') for s in states):
                 log('stopped', dep['id'][:8], states)
                 return dep
     raise RuntimeError(f'could not stop deployment {dep["id"]}')
+
+
+def replica_count(name):
+    regions = load('inventory.json')['services'][name]['replicas'] or {}
+    return sum(v['numReplicas'] for v in regions.values() if v) or 1
+
+
+def running_as_expected(deployment, name):
+    states = [i['status'] for i in deployment['instances']]
+    return deployment['status'] == 'SUCCESS' and states == ['RUNNING'] * replica_count(name)
+
+
+def preflight_app(name, old_id, new_id):
+    """Pin the live SHA before stop/disconnect, and require a matching sleep deployment."""
+    old = deployments('old', old_id, 1)[0]
+    staged = deployments('new', new_id, 1)[0]
+    sha = (old.get('meta') or {}).get('commitHash', '')
+    recorded = load('inventory.json')['services'][name]['deployment']['commit']
+    if (not recorded or len(sha) != 40 or not sha.startswith(recorded) or
+            (staged.get('meta') or {}).get('commitHash') != sha or
+            not running_as_expected(old, name) or not running_as_expected(staged, name)):
+        raise RuntimeError(f'{name}: unexpected live/staged revision or deployment state')
+    if env_config('new')['services'][new_id]['deploy'].get('startCommand') != SLEEP_CMD:
+        raise RuntimeError(f'{name}: target must be sleeping')
+    log(name, 'verified production and staged revision', sha[:12])
+    return sha, old['id']
+
+
+def start_pinned_app(name, sha, new_id, deploy):
+    """Use the same revision that was built in sleep mode, even if main advanced."""
+    staged = deployments('new', new_id, 1)[0]
+    if (staged.get('meta') or {}).get('commitHash') != sha or staged['status'] != 'SUCCESS':
+        raise RuntimeError(f'{name}: staged revision does not match production')
+    commit_patch('new', {'services': {new_id: {'deploy': deploy}}}, f'cutover: start {name}', skip_deploys=True)
+    launched = gql('new', 'mutation($e:String!,$s:String!,$sha:String!){'
+                   'serviceInstanceDeployV2(environmentId:$e,serviceId:$s,commitSha:$sha)}',
+                   {'e': ids('new')[1], 's': new_id, 'sha': sha}, retries=1)['serviceInstanceDeployV2']
+    log(name, 'starting', sha[:12], launched[:8])
+    d = wait_new_deployment('new', new_id, staged['id'])
+    if d['id'] != launched or d['meta'].get('commitHash') != sha:
+        raise RuntimeError(f'{name}: unexpected deployment')
+    if d['status'] == 'SUCCESS':
+        for _ in range(20):
+            if d['id'] == launched and running_as_expected(d, name):
+                log(name, 'running replicas', len(d['instances']))
+                break
+            time.sleep(3)
+            d = deployments('new', new_id, 1)[0]
+        else:
+            raise RuntimeError(f'{name}: not all replicas are running')
+    return d
 
 
 def wait_new_deployment(side, service_id, before_id, timeout=600):

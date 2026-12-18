@@ -3,8 +3,10 @@ gateway group, sends one tiny request with that group's main model/endpoint, and
 usage: 20_verify.py [--models]"""
 import concurrent.futures
 import secrets
+import subprocess
 
 from lib import *
+from long_entry import public_url, relay
 
 M = load('map.json')
 inv = load('inventory.json')
@@ -23,23 +25,32 @@ for u in CFG['check_urls']:
     st, _, t = http('GET', u, timeout=20)
     check(st == 200, f'{u} -> {st} ({t:.1f}s)')
 le = CFG['long_entry']
-tcp = tcp_proxies('new', M['svc'][le['service']]['new'])[0]
-u = f"https://{le['dns_record']}:{tcp['proxyPort']}/v1/models"
-st, _, _ = http('GET', u, timeout=20)
-check(st == 401, f'{u} -> {st} (expect 401 without key)')
+try:
+    relay(le, tcp_proxies('new', M['svc'][le['service']]['new']))
+except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    check(False, f'long-entry relay: {exc}')
+for path, expected in [('health', 200), ('v1/models', 401)]:
+    u = f'{public_url(le)}/{path}'
+    st, _, _ = http('GET', u, timeout=20)
+    check(st == expected, f'{u} -> {st} (expect {expected} without key)')
 
 print('== instances (new must be RUNNING; old apps must not be)')
 for name, i in M['svc'].items():
-    n = [x['status'] for x in deployments('new', i['new'], 1)[0]['instances']]
+    dep = deployments('new', i['new'], 1)[0]
+    n = [x['status'] for x in dep['instances']]
     o = [x['status'] for x in (deployments('old', i['old'], 1) or [{'instances': []}])[0]['instances']]
-    check(n and all(s == 'RUNNING' for s in n), f'{name:<14} new={n} old={o}')
+    check(running_as_expected(dep, name), f'{name:<14} new={n} old={o}')
     if name in CFG['sleep_apps']:
+        commit = inv['services'][name]['deployment']['commit']
+        check(commit and dep['meta'].get('commitHash', '').startswith(commit), f'{name}: production revision {commit[:12]}')
         check(all(s != 'RUNNING' for s in o), f'{name:<14} old app stopped')
 
 print('== config: old vs new')
 oc, nc = env_config('old'), env_config('new')
 for name, i in M['svc'].items():
     a, b = oc['services'].get(i['old'], {}), nc['services'].get(i['new'], {})
+    if name in CFG['sleep_apps']:
+        check((b.get('deploy') or {}).get('startCommand') != SLEEP_CMD, f'{name}: sleep command removed')
     for sec in ('deploy', 'build'):
         x, y = a.get(sec) or {}, b.get(sec) or {}
         for k in sorted(set(x) | set(y)):

@@ -9,8 +9,17 @@ from lib import *
 M = load('map.json')
 gw = CFG['gateway']
 
+state = ssh('new', gw['postgres'], f'{PSQL} -v ON_ERROR_STOP=1 -c "SELECT pg_is_in_recovery()"')
+if state.strip() != 'f':
+    sys.exit('primary not verified, refusing to remove replication settings')
+for name in CFG['sleep_apps']:
+    sid = M['svc'][name]['new']
+    if (not running_as_expected(deployments('new', sid, 1)[0], name) or
+            env_config('new')['services'][sid]['deploy'].get('startCommand') == SLEEP_CMD):
+        sys.exit(f'{name} not live on new project')
+
 log('old Postgres:', ssh('old', gw['postgres'], 'sed -i "/# mig-newacct$/d" "$PGDATA/pg_hba.conf"\n'
-                         f"{PSQL} -c \"SELECT pg_drop_replication_slot('{SLOT}') FROM pg_replication_slots WHERE slot_name='{SLOT}'\""
+                         f"{PSQL} -v ON_ERROR_STOP=1 -c \"SELECT pg_drop_replication_slot('{SLOT}') FROM pg_replication_slots WHERE slot_name='{SLOT}'\""
                          ' -c "SELECT pg_reload_conf()" -c "SELECT count(*) FROM pg_replication_slots"').replace('\n', ' | '))
 
 oc = env_config('old')
@@ -25,8 +34,9 @@ for name in targets:
     log(f'old {name}: stopped and disconnected')
 
 pg = M['svc'][gw['postgres']]['new']
-log('new Postgres:', ssh('new', gw['postgres'], f'{PSQL} -c "ALTER SYSTEM RESET primary_conninfo" -c "ALTER SYSTEM RESET primary_slot_name"'
-                         ' -c "SELECT pg_reload_conf()"; grep -c primary_conninfo "$PGDATA/postgresql.auto.conf"').replace('\n', ' | '))
+log('new Postgres:', ssh('new', gw['postgres'], 'sed -i "/# mig-newacct$/d" "$PGDATA/pg_hba.conf"\n'
+                         f'{PSQL} -v ON_ERROR_STOP=1 -c "ALTER SYSTEM RESET primary_conninfo" -c "ALTER SYSTEM RESET primary_slot_name"'
+                         ' -c "SELECT pg_reload_conf()"; test -r "$PGDATA/postgresql.auto.conf"; if grep -q primary_conninfo "$PGDATA/postgresql.auto.conf"; then exit 1; fi; echo cleared').replace('\n', ' | '))
 commit_patch('new', {'services': {pg: {'deploy': {'startCommand': None},
                                        'variables': {k: None for k in ('MIG_SRC_HOST', 'MIG_SRC_PORT', 'MIG_SRC_PASSWORD', 'MIG_SLOT')}}}},
              'migration cleanup (applies on next restart)', skip_deploys=True)

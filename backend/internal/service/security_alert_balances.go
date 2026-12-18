@@ -88,7 +88,7 @@ func normalizeChannelBalanceLevel(level int) int {
 
 // isOpsAlertKind 渠道/用户余额类告警，投递时使用「运营告警」标题。
 func isOpsAlertKind(kind string) bool {
-	return strings.HasPrefix(kind, "channel_") || kind == securityAlertKindUserBalance || kind == securityAlertKindUserWatch
+	return kind == hkKind || strings.HasPrefix(kind, "channel_") || kind == securityAlertKindUserBalance || kind == securityAlertKindUserWatch
 }
 
 // channelBalanceReader 上游余额查询（*UpstreamBalanceService 实现，测试可替换）。

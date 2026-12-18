@@ -1,12 +1,12 @@
 # 长任务入口（Railway 服务 caddy-long）
 #
-# 对外只走 Railway TCP Proxy（四层转发），不经过 Railway 的 HTTP 边缘，
+# 客户连接香港 HAProxy 固定端口 30373，透传到 Railway TCP Proxy，不经过 Railway 的 HTTP 边缘，
 # 所以没有它的 15 分钟总时长 / 5 分钟无数据 / 5 分钟上传 限制。
 # 代价：TCP Proxy 不传客户端真实 IP，网关看到的都是 100.64.x.x，
 # 配了 IP 白名单的 API key 不能走这个入口。
 #
 # 环境变量：
-#   LONG_ENTRY_DOMAIN  证书域名，CNAME 到 TCP Proxy 的域名（Cloudflare 上必须是「仅 DNS」）
+#   LONG_ENTRY_DOMAIN  证书域名，A 记录指向香港转发机（仅 DNS），证书由本服务维护
 #   CF_API_TOKEN       Cloudflare「Edit zone DNS」Token，用于 DNS-01 签发/续期证书
 #   UPSTREAM_HOST/PORT 网关内网地址
 {
