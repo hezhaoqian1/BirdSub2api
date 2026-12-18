@@ -1,9 +1,9 @@
-# Railway 账号迁移手册（每月一次）
+# Railway 账号迁移手册
 
 把 `fearless-luck` 整个项目（网关 + coincoin + 通联 + 长任务入口）从旧 Railway 账号搬到新账号。
 做法是**在新账号重建项目 + 数据实时同步 + 逐个服务切换**，不用 Railway 的 project transfer。
 
-> 第一次实操：2026-10-29。
+> 最近一次：[2026-12-18 生产切换记录](2026-12-18.md)。下次以实时盘点为准，不能照搬工作目录。
 > 耗时为 10 月旧数据规模下的参考值。2026-12-18 已更新固定入口、版本核对、数据库扩容、Redis 快照和 MySQL 增量流程。
 
 ---
@@ -15,9 +15,9 @@
 | A 盘点 | 导出旧项目配置、变量、卷、域名、数据库参数 | 否 | 2 分钟 |
 | B 搭建 | 新项目建同名服务/卷，变量照搬，应用先"休眠"；Postgres 做成旧库的实时从库 | 否 | 10 分钟 |
 | C 同步 | Postgres 流复制、Redis 快照演练、MySQL 预拷贝 | 否 | PG 25 GB 约 7 分钟；MySQL 视大小 |
-| D 切换 | 网关 → 长任务入口 → 通联 → coincoin | **是，逐个短暂停服** | 每个 1～3 分钟 |
+| D 切换 | 网关 → 长任务入口 → 通联 → coincoin | **是，逐个短暂停服** | 12 月实测约 1.5～5 分钟 |
 | E 验证 | 全部入口、副本、配置/参数对比、按分组测模型 | 否 | 5 分钟 |
-| F 收尾 | 清理复制配置、移除旧服务、后台补历史日志 | 否 | 后台 |
+| F 收尾 | 清理复制配置、确认旧应用停机、保留旧库，按需补历史日志 | 否 | 后台 |
 
 **各服务预计停服**（时间仅供参考，实际以当前数据量和服务状态为准）
 
@@ -38,14 +38,14 @@
 | 服务 | 类型 | 数据怎么搬 | 对外入口 | 迁移后会变什么 |
 |---|---|---|---|---|
 | BirdSub2api | 网关（GitHub `hezhaoqian1/BirdSub2api` main，2 副本） | 无状态 | birdapi.up.railway.app | 不变（域名释放后新项目立即认领） |
-| Postgres | 网关主库（约 25 GB） | **物理流复制**，切换时提升 | 内网 | 不变 |
+| Postgres | 网关主库（12 月备份约 209 GiB，卷 500 GB） | **物理流复制**，切换时提升 | 内网 | 不变 |
 | Redis | 网关缓存/并发槽 | 停写后通过 SSH 传输 RDB 快照 | 内网 | 不变 |
 | caddy-long | 长任务入口（`deploy/railway-long-entry`，`railway up` 上传） | 证书自动重签 | api.birdbirdapi.com:30373 | 仅香港机到 Railway 的目标域名和端口可能变化 |
 | coincoin-proxy | coincoin 主站（GitHub `hezhaoqian1/coincoin-proxy` master） | 无状态 | clawfather.up.railway.app、birdapi.ai 系列 | 保留香港 Caddy 配置 |
-| 中转站MySQL | coincoin 库（约 6.5 GB，请求日志占 5.3 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
+| 中转站MySQL | coincoin 库（卷 50 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
 | 中转站Redis | coincoin 缓存（几十个临时键） | 不迁，新库从空开始 | 内网 | 不变 |
 | 通联专属 | 通联站（同 coincoin-proxy 代码） | 无状态 | datayes.up.railway.app | 不变 |
-| 通联MySQL | 通联库（约 0.75 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
+| 通联MySQL | 通联库（卷 50 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
 | 通联Redis | 通联缓存 | 不迁 | 内网 | 不变 |
 
 不变的：**静态出口 IP**（新加坡共享池 208.77.246.240/.241/.242，10-29 实测新旧一致，上游白名单不用改；每次仍要核对）、所有环境变量、副本数、资源上限、区域（asia-southeast1-eqsg3a）。
@@ -80,7 +80,7 @@
 
 ## 3. 操作步骤
 
-所有脚本在 `deploy/railway-migration/scripts/`，从仓库根目录运行，例如 `python -X utf8 deploy/railway-migration/scripts/00_inventory.py`。
+所有脚本在 `deploy/railway-migration/scripts/`，以下命令先从仓库根目录执行 `cd deploy/railway-migration`。
 脚本输出都带时间戳；每一步看到"成功标志"再做下一步。
 
 ### A. 盘点（不影响线上）
@@ -136,7 +136,7 @@ python -X utf8 scripts/12_long_entry.py
 ```
 从新项目选出映射到 8443 的唯一 TCP Proxy，核对香港机当前目标。直连新后端验证 TLS、健康检查和鉴权后，平滑重载 HAProxy，再核对运行中的后端及原公网地址。DNS 和客户端端口保持不变。失败先停止后续步骤，按[回滚说明](../hk-long-entry/README.md)处理。
 
-**D3. 通联、D4. coincoin**（各约 2 分钟）
+**D3. 通联、D4. coincoin**（12 月实测约 1 分 37 秒、4 分 57 秒）
 ```
 python -X utf8 scripts/11_cutover_app.py tl
 python -X utf8 scripts/11_cutover_app.py zz
@@ -182,7 +182,7 @@ python -X utf8 scripts/30_cleanup.py
 
 **域名**
 - `*.up.railway.app`：旧服务删掉后约 3 秒新账号就能认领（`serviceDomainUpdate` 改名），客户端地址不变
-- 自定义域名（Cloudflare 橙色云朵代理）：CNAME 不改也能用，但 Railway 要重新验证归属，`_railway-verify` 的 **TXT 值每个新项目都不同**，而且只有在新项目创建域名那一刻才生成。TXT 生效后 Railway 约 3 分钟验证完。旧的 TXT 可以留着。
+- 仅历史流程（现有香港入口不需要此步）：Railway 直绑的自定义域名（Cloudflare 橙色云朵代理）：CNAME 不改也能用，但 Railway 要重新验证归属，`_railway-verify` 的 **TXT 值每个新项目都不同**，而且只有在新项目创建域名那一刻才生成。TXT 生效后 Railway 约 3 分钟验证完。旧的 TXT 可以留着。
 
 **静态出口 IP**：新加坡是共享 IP 池，10-29 新旧完全一致。每次用 `20_verify.py` 核对，变了就要通知上游改白名单。
 
@@ -203,7 +203,7 @@ python -X utf8 scripts/30_cleanup.py
 | 7 | datayes.coincoin.ai / coincoin.ai 停了 15～19 分钟 | 新项目要新的 TXT 验证，等人工添加 | 提前要 `CF_TOKEN_COINCOIN`，脚本自动加；先转域名再同步数据，让验证时间和同步重叠 |
 | 8 | 中转站库预拷贝 40 分钟才导了一半 | 请求日志 5.3 GB，单线程导入 | 切换不等预拷贝；关键表全量 + 窗口补，日志后台补 |
 | 9 | 预拷贝没跑完就切换有覆盖风险 | 预拷贝按表名字母序 DROP/重建，会用旧快照覆盖之后的表 | 切换前先停掉预拷贝 |
-| 10 | clawfather 多停了 20 分钟 | 增量里请求日志窗口补得慢，挡住了启动；我的脚本还误判了部署状态 | 请求日志窗口挪到应用启动之后在后台补 |
+| 10 | clawfather 多停了 20 分钟 | 增量里请求日志窗口补得慢，挡住了启动；我的脚本还误判了部署状态 | 10 月临时做法为后台补；当前默认停写期间补齐并核对，禁止沿用旧表名单 |
 | 11 | Windows 下 Python 调 `railway` 找不到命令；远端命令引号转义出错 | 要用 `railway.cmd`；shell 引号嵌套 | `lib.py` 自动找 CLI；远端脚本统一 base64 传过去 |
 | 12 | 旧账号 GraphQL 报 Not Authorized | CLI 的 OAuth token 过期；`serviceDomainAvailable` 只有新账号 token 能查 | 先 `railway whoami` 刷新，或直接用 `OLD_RAILWAY_TOKEN` |
 
@@ -221,7 +221,8 @@ python -X utf8 scripts/30_cleanup.py
 - [ ] coincoin 后台概览能加载（`/admin/metrics/summary` 200），数据库没有长时间等锁的连接
 - [ ] coincoin 关键表行数一致：users、credit_allocations、credit_balances、payment_orders、api_keys（billing_ledger 新库只会多）
 - [ ] 旧应用全部 EXITED/REMOVED，并已断开 GitHub
-- [ ] 推一次代码，确认新账号能自动部署
+- [ ] 按[香港告警手册](../hk-long-entry/ALERTS.md)复核网关开关、可选 CAM 变量、企微投递和心跳。网关两副本只应领取一轮检查。
+- [ ] 核对 Git 分支与生产实际 SHA 是否一致；如果分支领先，不要通过推代码测试自动部署，先安排版本发布窗口。
 
 ---
 
@@ -246,6 +247,6 @@ python -X utf8 scripts/30_cleanup.py
 
 - [ ] **新 MySQL 开 binlog**：去掉启动命令里的 `--disable-log-bin`，加 `--server-id=<唯一值> --binlog-expire-logs-seconds=259200`。要重启一次 MySQL，放低峰。开了之后下次可以做 MySQL 主从，切换零增量
 - [ ] 核对香港机续费状态及长任务入口的证书有效期
-- [ ] 中转站库 `coincoin_request_logs` 定保留期或归档（现在 5.3 GB，是 MySQL 迁移慢的主要原因）
+- [ ] 中转站库 `coincoin_request_logs` 定保留期或归档（10 月约 5.3 GB；先重新盘点）
 - [ ] 新 Postgres 开每日自动备份（旧账号也没开）
 - [ ] 下次迁移时，"旧账号"就是这次的新账号：把 `work/migration.json` 的 old 改成当前项目，new 改成下一个工作区

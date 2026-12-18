@@ -1,0 +1,24 @@
+name: HK entry monitor
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: hk-entry-monitor
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.repository == 'hezhaoqian1/BirdSub2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/hk-long-entry/monitor
+      - name: Check TLS, application responses and host heartbeat
+        run: python3 -I deploy/hk-long-entry/monitor/monitor.py external

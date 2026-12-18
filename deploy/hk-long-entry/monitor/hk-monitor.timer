@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Hong Kong relay resources every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

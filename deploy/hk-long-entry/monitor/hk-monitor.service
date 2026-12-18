@@ -1,0 +1,24 @@
+[Unit]
+Description=Sample Hong Kong relay resources and report threshold changes
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hk-monitor
+Group=hk-monitor
+StateDirectory=hk-monitor
+StateDirectoryMode=0700
+RuntimeDirectory=hk-pulse
+RuntimeDirectoryPreserve=yes
+EnvironmentFile=/etc/hk-monitor/host.env
+ExecStart=/usr/bin/python3 -I /opt/hk-monitor/monitor.py host
+TimeoutStartSec=55
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=

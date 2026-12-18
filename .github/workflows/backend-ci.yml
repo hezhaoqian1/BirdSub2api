@@ -8,6 +8,16 @@ permissions:
   contents: read
 
 jobs:
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test relay operations and alerts offline
+        run: |
+          python3 -m unittest discover -s deploy/hk-long-entry/monitor
+          python3 -m unittest discover -s deploy/railway-migration/scripts
+          for script in deploy/railway-migration/scripts/*.sh; do bash -n "$script"; done
+
   shell:
     runs-on: macos-15
     steps:
