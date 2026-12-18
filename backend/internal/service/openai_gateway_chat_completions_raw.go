@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -390,7 +391,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	// 读间隔上限：上游返回 200 后挂住 SSE（不发数据也不断连）时结束读取。
+	// 启用时由行泵 goroutine 读上游，flush 改在本 goroutine 的读循环里做，
+	// 不能再挂在上游 Read 上（否则与写客户端并发）。
+	streamInterval := anthropicNativeStreamInterval(s.cfg)
+	var upstreamBody io.Reader = &flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}
+	if streamInterval > 0 {
+		upstreamBody = resp.Body
+	}
+	scanner := s.newUpstreamSSEScanner(upstreamBody)
 	pendingLines := make([]string, 0, 8)
 	// openEventLines 暂存尚未到 SSE 事件边界（空行）的行，见扫描循环。
 	openEventLines := make([]string, 0, 4)
@@ -430,8 +439,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	handleLine := func(line string) {
 		refusalDetector.ObserveSSELine(line)
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
@@ -468,7 +476,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			// 事件到边界前只暂存：上游在事件中途断开时，半截事件不能先写给客户端，
 			// 否则 handler 补发的 error 帧会与它拼成同一个 SSE 事件，客户端解析 JSON 失败。
 			openEventLines = append(openEventLines, line)
-			continue
+			return
 		}
 		for _, eventLine := range openEventLines {
 			writeLine(eventLine)
@@ -478,11 +486,35 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
 	}
+
+	var scanErr error
+	if streamInterval <= 0 {
+		for scanner.Scan() {
+			handleLine(scanner.Text())
+		}
+		scanErr = scanner.Err()
+	} else {
+		pump := newAnthropicNativeLinePump(scanner, streamInterval, s.cfg)
+		defer pump.stop()
+		for {
+			line, rerr := pump.next()
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					scanErr = rerr
+				}
+				break
+			}
+			handleLine(line)
+			// 已到达的行处理完、即将等待上游时统一 flush，语义同 flushBeforeUpstreamRead。
+			if len(pump.events) == 0 {
+				flushToClient()
+			}
+		}
+	}
 	// 上游结束时仍未到事件边界：data 完整（只缺结尾空行）时补上边界送达，否则是被截断的
 	// 半截事件，丢弃。客户端取消时不会再追加任何帧，保持原样不补边界。
 	if len(openEventLines) > 0 {
-		readErr := scanner.Err()
-		canceled := errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded)
+		canceled := errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded)
 		if openAISSEEventLinesComplete(openEventLines) {
 			for _, eventLine := range openEventLines {
 				writeLine(eventLine)
@@ -501,6 +533,24 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		openEventLines = nil
 	}
 	flushToClient()
+
+	if errors.Is(scanErr, errAnthropicNativeStreamIdle) {
+		// 关闭上游连接，解除泵 goroutine 阻塞的读并归还连接池位。
+		_ = resp.Body.Close()
+		if terminal.Terminated() {
+			// 终止信号已到、只是上游未关连接：按正常收流处理。
+			scanErr = nil
+		} else if !clientDisconnected {
+			logger.L().Warn("openai chat_completions raw: data interval timeout",
+				zap.String("request_id", requestID),
+				zap.String("model", originalModel),
+				zap.Duration("interval", streamInterval),
+			)
+			if s.rateLimitService != nil && c.Request != nil {
+				s.rateLimitService.HandleStreamTimeout(c.Request.Context(), account, originalModel)
+			}
+		}
+	}
 
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
@@ -522,8 +572,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
-	scanErr := scanner.Err()
-	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
+	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) &&
+		!errors.Is(scanErr, errAnthropicNativeStreamIdle) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
 			zap.Error(scanErr),
 			zap.String("request_id", requestID),
