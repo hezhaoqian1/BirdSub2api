@@ -174,9 +174,10 @@ func (s *SecurityAlertService) recordHK(ctx context.Context, now time.Time, read
 			continue
 		}
 		title, severity := "香港入口告警", SecurityAlertWarning
-		if next.Level == 0 {
+		switch next.Level {
+		case 0:
 			title, severity = "香港入口已恢复", SecurityAlertInfo
-		} else if next.Level == 2 {
+		case 2:
 			severity = SecurityAlertCritical
 		}
 		if err = emitSecurityAlert(ctx, tx, securityAlertDraft{Kind: hkKind, Title: title, Severity: severity, Lines: []string{r.detail, formatSecurityTime(now, s.loc)}}); err != nil {
