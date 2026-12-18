@@ -1,0 +1,28 @@
+# Dedicated to the fixed BirdAPI endpoint. TLS terminates at Railway caddy-long.
+global
+    chroot /var/lib/haproxy
+    user haproxy
+    group haproxy
+    maxconn 4096
+    stats socket /run/haproxy/admin.sock mode 600 level operator expose-fd listeners
+
+defaults
+    mode tcp
+    timeout connect 10s
+    timeout client 2h
+    timeout server 2h
+    option tcpka
+    clitcpka-idle 60s
+    srvtcpka-idle 60s
+
+resolvers system_dns
+    parse-resolv-conf
+    hold valid 30s
+    hold timeout 60s
+    resolve_retries 3
+    timeout resolve 2s
+    timeout retry 1s
+
+listen birdapi_long
+    bind 0.0.0.0:30373
+    server railway @RAILWAY_TCP@ resolvers system_dns resolve-prefer ipv4 init-addr libc,none

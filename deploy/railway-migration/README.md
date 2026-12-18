@@ -19,20 +19,17 @@
 | E 验证 | 全部入口、副本、配置/参数对比、按分组测模型 | 否 | 5 分钟 |
 | F 收尾 | 清理复制配置、移除旧服务、后台补历史日志 | 否 | 后台 |
 
-**各服务预计停服**（按这份流程、Cloudflare token 提前备好时）：
+**各服务预计停服**（时间仅供参考，实际以当前数据量和服务状态为准）
 
 | 服务 | 入口 | 预计停服 | 10-29 实际 |
 |---|---|---|---|
 | 网关 BirdSub2api | birdapi.up.railway.app | 约 2 分钟 | 2 分钟 |
 | 通联专属 | datayes.up.railway.app | 约 1 分钟 | 1 分钟 |
-| 通联专属 | datayes.coincoin.ai | 约 4 分钟（等 Railway 验证） | 约 15 分钟（等人工加 TXT） |
 | coincoin-proxy | clawfather.up.railway.app | 约 2 分钟 | 23 分钟（脚本问题，已修） |
-| coincoin-proxy | coincoin.ai | 约 4 分钟 | 19 分钟（等人工加 TXT） |
-| 长任务入口 | api.birdbirdapi.com:端口 | 立即可用，**端口会变** | — |
+| coincoin-proxy | birdapi.ai、api.birdapi.ai、hk.birdapi.ai | 跟随 clawfather | — |
+| 长任务入口 | api.birdbirdapi.com:30373 | 跟随网关，另加后端切换和验证时间 | — |
 
-**必须人工参与的只有两件事**：
-1. 提前准备一个能改 **coincoin.ai** DNS 的 Cloudflare token，否则切换时要有人在线加 TXT 记录。
-2. 切换后通知长任务客户**新端口**。
+**2026-12-18 更新**　长任务地址固定为 `https://api.birdbirdapi.com:30373`，换账号时只调整香港 HAProxy 的后端。Coincoin 的 `birdapi.ai` 系列域名由香港 Caddy 在 443 接入，沿用 `clawfather.up.railway.app`。`coincoin.ai` 和 `datayes.coincoin.ai` 已停用，旧配置里的两个 `custom_domain` 都要改成 `null`。
 
 ---
 
@@ -43,11 +40,11 @@
 | BirdSub2api | 网关（GitHub `hezhaoqian1/BirdSub2api` main，2 副本） | 无状态 | birdapi.up.railway.app | 不变（域名释放后新项目立即认领） |
 | Postgres | 网关主库（约 25 GB） | **物理流复制**，切换时提升 | 内网 | 不变 |
 | Redis | 网关缓存/并发槽 | **REPLICAOF** 主从 | 内网 | 不变 |
-| caddy-long | 长任务入口（`deploy/railway-long-entry`，`railway up` 上传） | 证书自动重签 | api.birdbirdapi.com:**端口** | **TCP 端口变** |
-| coincoin-proxy | coincoin 主站（GitHub `hezhaoqian1/coincoin-proxy` master） | 无状态 | clawfather.up.railway.app、coincoin.ai | coincoin.ai 要重新 TXT 验证 |
+| caddy-long | 长任务入口（`deploy/railway-long-entry`，`railway up` 上传） | 证书自动重签 | api.birdbirdapi.com:30373 | 仅香港机到 Railway 的目标域名和端口可能变化 |
+| coincoin-proxy | coincoin 主站（GitHub `hezhaoqian1/coincoin-proxy` master） | 无状态 | clawfather.up.railway.app、birdapi.ai 系列 | 保留香港 Caddy 配置 |
 | 中转站MySQL | coincoin 库（约 6.5 GB，请求日志占 5.3 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
 | 中转站Redis | coincoin 缓存（几十个临时键） | 不迁，新库从空开始 | 内网 | 不变 |
-| 通联专属 | 通联站（同 coincoin-proxy 代码） | 无状态 | datayes.up.railway.app、datayes.coincoin.ai | datayes.coincoin.ai 要重新 TXT 验证 |
+| 通联专属 | 通联站（同 coincoin-proxy 代码） | 无状态 | datayes.up.railway.app | 不变 |
 | 通联MySQL | 通联库（约 0.75 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
 | 通联Redis | 通联缓存 | 不迁 | 内网 | 不变 |
 
@@ -65,19 +62,19 @@
 - [ ] 本机 `railway ssh` 能用（第一次用新 token 时 CLI 会注册本机 SSH key）
 - [ ] 新账号 GitHub 授权能访问 `hezhaoqian1/BirdSub2api`、`hezhaoqian1/coincoin-proxy`（两个都是公开仓库，能部署；但**推代码自动部署**需要 Railway GitHub App 有权限，迁完要验证）
 
-**Cloudflare**
-- [ ] **coincoin.ai** 区域的 API token（权限 Zone → DNS → Edit），设为 `CF_TOKEN_COINCOIN`。有了它脚本会自动加 TXT，coincoin.ai 只停 4 分钟左右；没有就得有人在线手动加。
-- birdbirdapi.com 的 token 已经在 caddy-long 的 `CF_API_TOKEN` 变量里，脚本自动用。
+**长任务入口与域名**
+- [ ] 对照[香港入口操作手册](../hk-long-entry/README.md)核对 A 记录、固定端口、VPS 到期时间、SSH 密钥和主机指纹。保留 `caddy-long` 的 `CF_API_TOKEN` 供 DNS-01 续证。
+- [ ] 确认新项目沿用 `clawfather.up.railway.app` 和 `datayes.up.railway.app`，无需给已弃用的域名添加 TXT。
 
 **本机**
 - Python 3.10+、Railway CLI；旧账号用 CLI 登录或设 `OLD_RAILWAY_TOKEN`
 - 复制 `migration.example.json` 为 `work/migration.json`，填旧项目 ID/环境 ID、新工作区 ID（`work/` 已 gitignore，里面会有带密钥的导出文件，**不要提交**）
-  - 本机的 `work/migration.json` 已经按"下个月从当前项目迁出"填好（old = 当前的 fearless-luck），只差 `new.workspace_id`
+  - 新一轮迁移请先单独备份上一轮 `work/`，用干净目录和最新示例重新核对 ID、域名以及 `long_entry`。不要复用上一轮的 `map.json`、`precopy.json` 或已填入的新项目 ID。
   - 脚本先只读跑一遍 `00_inventory.py` 确认能连上，再往下走
 
 **沟通**
 - 选低峰时段（建议北京时间 04:00～06:00）
-- 提前告诉长任务客户：迁移后端口会变，新端口切换后发出
+- 提前公告维护窗口，提醒客户避开该时段发起长请求。地址和端口不变，D1 停旧网关仍会影响在途请求。
 
 ---
 
@@ -123,6 +120,8 @@ python -X utf8 scripts/03_status.py
 
 ### D. 切换（会短暂停服，按顺序做）
 
+**D1 前**　用本轮 B 生成的 `map.json` 执行 `python -X utf8 scripts/12_long_entry.py --check`，核对当前旧目标和公网入口。先确认新 `caddy-long` 上的域名证书已就绪。待旧网关的长任务跑完再停服。
+
 **D1. 网关**（约 2 分钟）
 ```
 python -X utf8 scripts/10_cutover_gateway.py
@@ -134,16 +133,16 @@ python -X utf8 scripts/10_cutover_gateway.py
 ```
 python -X utf8 scripts/12_long_entry.py
 ```
-把 `api.birdbirdapi.com` 的 CNAME 指到新 TCP 代理，打印新地址 `https://api.birdbirdapi.com:<新端口>` → **发给长任务客户**。
+从新项目选出映射到 8443 的唯一 TCP Proxy，核对香港机当前目标。直连新后端验证 TLS、健康检查和鉴权后，平滑重载 HAProxy，再核对运行中的后端及原公网地址。DNS 和客户端端口保持不变。失败先停止后续步骤，按[回滚说明](../hk-long-entry/README.md)处理。
 
-**D3. 通联、D4. coincoin**（各约 2 分钟 + 域名验证）
+**D3. 通联、D4. coincoin**（各约 2 分钟）
 ```
 python -X utf8 scripts/11_cutover_app.py tl
 python -X utf8 scripts/11_cutover_app.py zz
 ```
 顺序（已按 10-29 的教训调整）：
 1. 停旧应用，**核实实例真的退出**；`deploymentStop` 不生效就 `deploymentRemove`；断开旧服务的 GitHub
-2. **先转自定义域名**：删旧的 → 新服务创建 → 拿到新验证值 → 有 `CF_TOKEN_COINCOIN` 就自动加 TXT，否则打印出来让人加。Railway 大约 3 分钟验证完，这段时间和下面的数据同步重叠
+2. 当前两项 `custom_domain` 都为 `null`，跳过自定义域名转移和 TXT 验证。
 3. 如果预拷贝还没跑完，先停掉它，否则它稍后可能用旧快照覆盖新数据
 4. 补关键数据（应用停着，数据一致）：小表全量重拷，账单流水、图片任务按时间窗口补
 5. 启动新应用（恢复原启动命令）
@@ -211,7 +210,7 @@ python -X utf8 scripts/30_cleanup.py
 
 ## 6. 验证清单
 
-- [ ] 所有入口 200：birdapi `/health`、coincoin.ai、clawfather、datayes.coincoin.ai、datayes.up.railway.app；长任务入口不带 key 返回 401
+- [ ] 网关、clawfather、datayes 和 `birdapi.ai` 系列健康检查通过。长任务入口固定 30373，`/health` 返回 200，匿名 `/v1/models` 返回 401，HAProxy 实际指向新项目。
 - [ ] 副本：网关 2 个 RUNNING，其余各 1 个
 - [ ] 配置对比无意外差异（资源上限、启动命令、健康检查、优雅下线时间、区域、变量名集合、卷大小）
 - [ ] Postgres 非默认参数一致；MySQL `max_connections` 等持久化参数一致；Redis 参数一致
@@ -245,7 +244,7 @@ python -X utf8 scripts/30_cleanup.py
 ## 8. 下次迁移前要做的（做了能明显缩短停服）
 
 - [ ] **新 MySQL 开 binlog**：去掉启动命令里的 `--disable-log-bin`，加 `--server-id=<唯一值> --binlog-expire-logs-seconds=259200`。要重启一次 MySQL，放低峰。开了之后下次可以做 MySQL 主从，切换零增量
-- [ ] 拿到 `CF_TOKEN_COINCOIN`
+- [ ] 核对香港机续费状态及长任务入口的证书有效期
 - [ ] 中转站库 `coincoin_request_logs` 定保留期或归档（现在 5.3 GB，是 MySQL 迁移慢的主要原因）
 - [ ] 新 Postgres 开每日自动备份（旧账号也没开）
 - [ ] 下次迁移时，"旧账号"就是这次的新账号：把 `work/migration.json` 的 old 改成当前项目，new 改成下一个工作区

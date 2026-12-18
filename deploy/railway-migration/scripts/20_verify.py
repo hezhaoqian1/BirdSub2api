@@ -3,8 +3,10 @@ gateway group, sends one tiny request with that group's main model/endpoint, and
 usage: 20_verify.py [--models]"""
 import concurrent.futures
 import secrets
+import subprocess
 
 from lib import *
+from long_entry import public_url, relay
 
 M = load('map.json')
 inv = load('inventory.json')
@@ -23,10 +25,14 @@ for u in CFG['check_urls']:
     st, _, t = http('GET', u, timeout=20)
     check(st == 200, f'{u} -> {st} ({t:.1f}s)')
 le = CFG['long_entry']
-tcp = tcp_proxies('new', M['svc'][le['service']]['new'])[0]
-u = f"https://{le['dns_record']}:{tcp['proxyPort']}/v1/models"
-st, _, _ = http('GET', u, timeout=20)
-check(st == 401, f'{u} -> {st} (expect 401 without key)')
+try:
+    relay(le, tcp_proxies('new', M['svc'][le['service']]['new']))
+except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+    check(False, f'long-entry relay: {exc}')
+for path, expected in [('health', 200), ('v1/models', 401)]:
+    u = f'{public_url(le)}/{path}'
+    st, _, _ = http('GET', u, timeout=20)
+    check(st == expected, f'{u} -> {st} (expect {expected} without key)')
 
 print('== instances (new must be RUNNING; old apps must not be)')
 for name, i in M['svc'].items():
