@@ -78,6 +78,9 @@ func (s *SecurityAlertService) runTick() {
 		s.cleanupFidelityChecks(ctx)
 		s.cleanupGeminiFingerprints(ctx)
 	}
+	if snap.cfg.Enabled {
+		s.checkHK(ctx)
+	}
 }
 
 func securityBucket(t time.Time, size time.Duration) string {
