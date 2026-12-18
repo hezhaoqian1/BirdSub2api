@@ -30,4 +30,12 @@ for t in $ALL; do
   if [ "$a" != "$b" ]; then echo "DIFF $t old=$a new=$b"; diffs=1; fi
 done
 test "$diffs" = 0 && test -n "$ALL" || exit 1
+# Do not log any balances. Compare sums while neither side has an application writer.
+for pair in coincoin_credit_balances:remaining_cents coincoin_billing_ledger:amount_cents coincoin_traffic_pack_balances:remaining_cents; do
+  t=${pair%%:*}; c=${pair#*:}
+  sql="SELECT COUNT(*),COALESCE(SUM($c),0),COALESCE(SUM(ABS($c)),0) FROM railway.$t"
+  a=$(mysql $SRC -N -e "$sql"); b=$(mysql -uroot -N -e "$sql")
+  if [ "$a" != "$b" ]; then echo "DIFF $t totals"; exit 1; fi
+  echo "$t totals match"
+done
 echo "delta-done tables=$(echo $ALL | wc -w)"
