@@ -4,7 +4,7 @@
 做法是**在新账号重建项目 + 数据实时同步 + 逐个服务切换**，不用 Railway 的 project transfer。
 
 > 第一次实操：2026-10-29。
-> 下面的步骤、耗时和坑都来自那次实操；脚本在 `scripts/`，是那次跑通的脚本整理版。
+> 耗时为 10 月旧数据规模下的参考值。2026-12-18 已更新固定入口、版本核对、数据库扩容、Redis 快照和 MySQL 增量流程。
 
 ---
 
@@ -14,7 +14,7 @@
 |---|---|---|---|
 | A 盘点 | 导出旧项目配置、变量、卷、域名、数据库参数 | 否 | 2 分钟 |
 | B 搭建 | 新项目建同名服务/卷，变量照搬，应用先"休眠"；Postgres 做成旧库的实时从库 | 否 | 10 分钟 |
-| C 同步 | Postgres 流复制、Redis 主从、MySQL 预拷贝 | 否 | PG 25 GB 约 7 分钟；MySQL 视大小 |
+| C 同步 | Postgres 流复制、Redis 快照演练、MySQL 预拷贝 | 否 | PG 25 GB 约 7 分钟；MySQL 视大小 |
 | D 切换 | 网关 → 长任务入口 → 通联 → coincoin | **是，逐个短暂停服** | 每个 1～3 分钟 |
 | E 验证 | 全部入口、副本、配置/参数对比、按分组测模型 | 否 | 5 分钟 |
 | F 收尾 | 清理复制配置、移除旧服务、后台补历史日志 | 否 | 后台 |
@@ -39,7 +39,7 @@
 |---|---|---|---|---|
 | BirdSub2api | 网关（GitHub `hezhaoqian1/BirdSub2api` main，2 副本） | 无状态 | birdapi.up.railway.app | 不变（域名释放后新项目立即认领） |
 | Postgres | 网关主库（约 25 GB） | **物理流复制**，切换时提升 | 内网 | 不变 |
-| Redis | 网关缓存/并发槽 | **REPLICAOF** 主从 | 内网 | 不变 |
+| Redis | 网关缓存/并发槽 | 停写后通过 SSH 传输 RDB 快照 | 内网 | 不变 |
 | caddy-long | 长任务入口（`deploy/railway-long-entry`，`railway up` 上传） | 证书自动重签 | api.birdbirdapi.com:30373 | 仅香港机到 Railway 的目标域名和端口可能变化 |
 | coincoin-proxy | coincoin 主站（GitHub `hezhaoqian1/coincoin-proxy` master） | 无状态 | clawfather.up.railway.app、birdapi.ai 系列 | 保留香港 Caddy 配置 |
 | 中转站MySQL | coincoin 库（约 6.5 GB，请求日志占 5.3 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
@@ -67,7 +67,7 @@
 - [ ] 确认新项目沿用 `clawfather.up.railway.app` 和 `datayes.up.railway.app`，无需给已弃用的域名添加 TXT。
 
 **本机**
-- Python 3.10+、Railway CLI；旧账号用 CLI 登录或设 `OLD_RAILWAY_TOKEN`
+- Python 3.10+、Railway CLI、OpenSSH。两侧分别配置 `ssh_identity.old` 和 `ssh_identity.new`，核实 `ssh.railway.com` 的主机指纹。旧账号用 CLI 登录或设 `OLD_RAILWAY_TOKEN`
 - 复制 `migration.example.json` 为 `work/migration.json`，填旧项目 ID/环境 ID、新工作区 ID（`work/` 已 gitignore，里面会有带密钥的导出文件，**不要提交**）
   - 新一轮迁移请先单独备份上一轮 `work/`，用干净目录和最新示例重新核对 ID、域名以及 `long_entry`。不要复用上一轮的 `map.json`、`precopy.json` 或已填入的新项目 ID。
   - 脚本先只读跑一遍 `00_inventory.py` 确认能连上，再往下走
@@ -104,7 +104,7 @@ python -X utf8 scripts/02_start_sync.py
 5. 给有域名的应用先建临时域名（切换时改名为正式域名）
 6. `railway up` 上传 caddy-long
 
-`02_start_sync.py`：Redis `REPLICAOF` 旧库；两个 MySQL 后台预拷贝；重放旧 MySQL 的 `SET PERSIST` 参数（如 `max_connections=500`）
+`02_start_sync.py` 通过 TLS 预拷贝两套 MySQL，重放旧库 `SET PERSIST` 参数（如 `max_connections=500`）。运行 `python -X utf8 scripts/redis_snapshot.py` 演练 SSH 传输与隔离加载，正式新 Redis 保持空库。
 
 为什么应用要休眠：网关会刷新上游 OAuth token、跑渠道监控等后台任务，两边同时跑会互相把 token 刷掉；而且 Postgres 还是只读从库，网关起来会报错。
 
@@ -114,9 +114,10 @@ python -X utf8 scripts/03_status.py
 ```
 **成功标志**：
 - Postgres：`in_recovery=t`、`wal receiver=streaming`、回放延迟 < 1 秒
-- Redis：`role:slave`、`master_link_status:up`
-- MySQL 预拷贝：`/tmp/precopy.done` 存在（中转站库请求日志很大，**不用等它**，切换时会处理）
-- 三个应用最新部署 SUCCESS（只是构建好，没在跑）
+- Redis 演练校验通过，目标库为 `role:master`，键数为 0。
+- 两套 MySQL 各自的 `/tmp/precopy.done` 均含 `rc=0`，核对表数和导入导出错误文件。
+- 三个应用最新部署 `SUCCESS`，容器运行 `tail -f /dev/null`，提交号和副本数量与旧生产一致。分支 HEAD 可能领先旧生产，需用原提交号完成休眠构建。
+- 如果平台限制空卷直接配置 500 GB，先在 `01_build_new.py` 的卷补丁中单独设置可容纳整个基础备份和 WAL 的初始容量，`map.json` 保留原目标容量。12 月这次使用 250 GB。等基础备份完成、新库进入 `streaming` 后再扩至原容量。扩容可能重启新库，再次确认挂载点实际空间、`streaming` 和回放进度。
 
 ### D. 切换（会短暂停服，按顺序做）
 
@@ -126,8 +127,8 @@ python -X utf8 scripts/03_status.py
 ```
 python -X utf8 scripts/10_cutover_gateway.py
 ```
-流程：停旧网关（核实实例已退出）→ 等旧库应用连接归零 → 记录旧库最后 LSN → 等新库回放追平 → `pg_promote()` → 新 Redis `REPLICAOF NO ONE` → 新网关恢复正式启动命令和健康检查（构建命中缓存，约 40 秒）→ 删旧域名、新服务认领 `birdapi.up.railway.app`（约 7 秒）→ `/health` 200。
-**回滚**：新网关起不来时脚本自动用旧镜像重新部署旧网关；旧库全程没动。
+流程：停旧网关（核实实例已退出）→ 等旧库应用连接归零 → 记录旧库最后 LSN → 等新库回放追平 → SSH 同步 Redis 并校验 → `pg_promote()` → 新网关按原生产版本恢复正式启动命令和健康检查，确认所有副本运行→ 删旧域名、新服务认领 `birdapi.up.railway.app`（约 7 秒）→ `/health` 200。
+**故障处理**　提升前确认新库仍为从库，再按需恢复旧部署。已提升或结果未知时保持旧网关停止，先核实新主库和写入情况，优先修复新侧。Redis 快照已写入时，禁止直接重跑 D1。
 
 **D2. 长任务入口**
 ```
@@ -143,11 +144,11 @@ python -X utf8 scripts/11_cutover_app.py zz
 顺序（已按 10-29 的教训调整）：
 1. 停旧应用，**核实实例真的退出**；`deploymentStop` 不生效就 `deploymentRemove`；断开旧服务的 GitHub
 2. 当前两项 `custom_domain` 都为 `null`，跳过自定义域名转移和 TXT 验证。
-3. 如果预拷贝还没跑完，先停掉它，否则它稍后可能用旧快照覆盖新数据
-4. 补关键数据（应用停着，数据一致）：小表全量重拷，账单流水、图片任务按时间窗口补
+3. 停服前已核实预拷贝成功。任一库预拷贝未完成时，其旧应用保留在线。
+4. 两侧应用停写期间小表全量重拷，账单流水、图片任务、请求日志按时间窗口补，逐表核对行数。
 5. 启动新应用（恢复原启动命令）
 6. 转 `*.up.railway.app` 域名
-7. 后台按天、不锁表地补请求日志（`--skip-add-locks`，见第 5 节第 5 条）
+7. 只有显式配置了 `mysql_background_tables` 才在后台补日志。当前示例没有后台补表。
 
 ### E. 全面验证
 ```
@@ -175,7 +176,7 @@ python -X utf8 scripts/30_cleanup.py
 - 新库启动命令用 `scripts/pg_standby_boot.sh`（base64 放在变量 `MIG_BOOT_B64` 里）：卷为空时 `pg_basebackup -R -X stream -S mig_newacct` 拉旧库（经旧库 TCP 代理），完成后交给 Railway 镜像自带的 `wrapper.sh` 正常启动
 - 切换时等回放追平旧库最后 LSN 再 `pg_promote()`：数据一字节不差，主键序列也不用管
 
-**Redis**：新库 `CONFIG SET masterauth` + `REPLICAOF <旧库TCP代理>`，切换时 `REPLICAOF NO ONE`。没有 TCP 代理的 Redis（coincoin 两个）只有临时缓存，不迁。
+**Redis**　停旧网关后，通过 SSH 在内存中传输 RDB，校验 SHA-256 和 `redis-check-rdb`。新容器启动仅监听回环地址的临时实例，用本机复制加载空库，解除复制后执行 `SAVE`。两套 Coincoin Redis 从空缓存启动。
 
 **MySQL**：旧库启动参数带 `--disable-log-bin`，没法做主从，所以先预拷贝，切换时补增量。主键是 UUID 字符串，只能按 `created_at`/`updated_at` 时间窗口补。**建议开 binlog**，下次就能用主从复制（见第 8 节）。
 

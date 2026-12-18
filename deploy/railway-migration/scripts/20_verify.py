@@ -36,16 +36,21 @@ for path, expected in [('health', 200), ('v1/models', 401)]:
 
 print('== instances (new must be RUNNING; old apps must not be)')
 for name, i in M['svc'].items():
-    n = [x['status'] for x in deployments('new', i['new'], 1)[0]['instances']]
+    dep = deployments('new', i['new'], 1)[0]
+    n = [x['status'] for x in dep['instances']]
     o = [x['status'] for x in (deployments('old', i['old'], 1) or [{'instances': []}])[0]['instances']]
-    check(n and all(s == 'RUNNING' for s in n), f'{name:<14} new={n} old={o}')
+    check(running_as_expected(dep, name), f'{name:<14} new={n} old={o}')
     if name in CFG['sleep_apps']:
+        commit = inv['services'][name]['deployment']['commit']
+        check(commit and dep['meta'].get('commitHash', '').startswith(commit), f'{name}: production revision {commit[:12]}')
         check(all(s != 'RUNNING' for s in o), f'{name:<14} old app stopped')
 
 print('== config: old vs new')
 oc, nc = env_config('old'), env_config('new')
 for name, i in M['svc'].items():
     a, b = oc['services'].get(i['old'], {}), nc['services'].get(i['new'], {})
+    if name in CFG['sleep_apps']:
+        check((b.get('deploy') or {}).get('startCommand') != SLEEP_CMD, f'{name}: sleep command removed')
     for sec in ('deploy', 'build'):
         x, y = a.get(sec) or {}, b.get(sec) or {}
         for k in sorted(set(x) | set(y)):

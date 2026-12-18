@@ -3,7 +3,7 @@ Order (fixed after 10-29):
  1. stop old app (verified) + disconnect its repo
  2. move the custom domain FIRST and add the TXT via Cloudflare if CF token is set -> Railway's ~3 min
     verification overlaps with the data sync instead of adding to the downtime
- 3. stop an unfinished precopy (it would overwrite tables later)
+ 3. require a successful precopy before stopping the old app
  4. delta: small tables full copy + window tables (REPLACE >= since) - apps on both sides are stopped
  5. start the new app
  6. move the *.up.railway.app domain
@@ -22,10 +22,16 @@ src_host, src_port = pre['src']
 # REPLACE window starts well before the precopy snapshot (timezone / late updates margin)
 t0 = time.mktime(time.strptime(pre['t0_utc'], '%Y-%m-%d %H:%M:%S')) - CFG.get('mysql_window_margin_hours', 12) * 3600
 since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t0))
-new_before = deployments('new', NEW, 1)[0]['id']
+sha, live_id = preflight_app(app['service'], OLD, NEW)
+
+# Never recreate tables while a partial precopy is still running.
+db = app['mysql']
+if not ssh('new', db, 'cat /tmp/precopy.done').startswith('rc=0 '):
+    sys.exit('precopy did not complete successfully; old app untouched')
 
 # 1. stop old app
-stop_app('old', OLD)
+save(f'cutover_{key}.json', {'old_deployment': live_id, 'sha': sha, 'since': since})
+stop_app('old', OLD, expected_id=live_id)
 gql('old', 'mutation($id:String!){ serviceDisconnect(id:$id){ id } }', {'id': OLD})
 
 # 2. custom domain first
@@ -55,19 +61,16 @@ if app.get('custom_domain'):
               f"    TXT  {txt_name}  {txt_value}\n    (optional CNAME {dom} -> {cd['status']['dnsRecords'][0]['requiredValue']}, keep proxy status)\n", flush=True)
 
 # 3 + 4. data
-db = app['mysql']
-log('precopy:', ssh('new', db, script('kill_precopy.sh')).replace('\n', ' | '))
 window = ' '.join(f'{t}:{c}' for t, c in CFG.get('mysql_window_tables', {}).items())
 skip = ' '.join(CFG.get('mysql_background_tables', {}))
 log('delta:\n' + ssh('new', db, f'echo {b64(script("mysql_delta.sh"))} | base64 -d > /tmp/delta.sh\n'
-                                f'WINDOW_TABLES="{window}" SKIP_TABLES="{skip}" sh /tmp/delta.sh {src_host} {src_port} "{since}"', timeout=1800))
+                                f'WINDOW_TABLES="{window}" SKIP_TABLES="{skip}" bash /tmp/delta.sh {src_host} {src_port} "{since}"', timeout=1800))
 log('flush:', ssh('new', db, 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -N -e "SET GLOBAL innodb_flush_log_at_trx_commit=1; SELECT @@max_connections"'))
 
 # 5. start the new app
-commit_patch('new', {'services': {NEW: {'deploy': {'startCommand': None}}}}, f'cutover: start {app["service"]}')
-d = wait_new_deployment('new', NEW, new_before)
+d = start_pinned_app(app['service'], sha, NEW, {'startCommand': None})
 if d['status'] != 'SUCCESS':
-    sys.exit(f'new {app["service"]} failed to start - check its logs; old one is stopped (redeploy it to roll back)')
+    sys.exit(f'new {app["service"]} failed to start - check its logs; verify writes on new before any rollback')
 
 # 6. service domain
 if app.get('service_domain'):
@@ -76,7 +79,7 @@ if app.get('service_domain'):
 # 7. background backfill, lock-free
 for t, c in CFG.get('mysql_background_tables', {}).items():
     log(f'backfill {t}:', ssh('new', db, f'echo {b64(script("mysql_backfill.sh"))} | base64 -d > /tmp/backfill.sh\n'
-                                         f'nohup sh /tmp/backfill.sh {src_host} {src_port} {t} {c} "{since}" > /dev/null 2>&1 < /dev/null &\n'
+                                         f'nohup bash /tmp/backfill.sh {src_host} {src_port} {t} {c} "{since}" > /dev/null 2>&1 < /dev/null &\n'
                                          f'sleep 2; echo "started, log: /tmp/backfill_{t}.log"'))
 
 # 8. wait for domains
@@ -87,4 +90,6 @@ for _ in range(60):
     if all(v == 200 for v in res.values()):
         break
     time.sleep(10)
+else:
+    sys.exit(f'{key} did not pass all entry checks')
 log(f'done {key}. Check the app logs for errors, then run 20_verify.py')

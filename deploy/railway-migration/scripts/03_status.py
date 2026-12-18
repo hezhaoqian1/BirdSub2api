@@ -13,7 +13,7 @@ print(ssh('new', gw['postgres'], f'{PSQL} -c "SELECT pg_is_in_recovery(), (SELEC
 
 for name, item in inv['services'].items():
     if item['image'].startswith('redis') and item['tcp_proxies']:
-        print(f'== {name}:', ssh('new', name, 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning INFO replication | grep -E "^role|master_link_status"').replace('\n', ' | '))
+        print(f'== {name}:', ssh('new', name, 'redis-cli -a "$REDIS_PASSWORD" --no-auth-warning INFO replication | grep -E "^role|master_link_status"; redis-cli -a "$REDIS_PASSWORD" --no-auth-warning DBSIZE').replace('\n', ' | '))
 
 for app in CFG['apps'].values():
     db = app['mysql']

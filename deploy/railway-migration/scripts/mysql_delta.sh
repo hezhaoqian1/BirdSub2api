@@ -1,3 +1,5 @@
+#!/usr/bin/env bash
+set -eo pipefail
 # Runs in a NEW MySQL container during cutover, while BOTH old and new apps are stopped.
 # 1) every table except WINDOW_TABLES/SKIP_TABLES: drop + full copy (they are small)
 # 2) WINDOW_TABLES ("table:column ..."): REPLACE rows with column >= SINCE (on top of the precopy)
@@ -6,7 +8,7 @@
 SRC_H=$1; SRC_P=$2; SINCE=$3
 : "${WINDOW_TABLES:=}"; : "${SKIP_TABLES:=}"
 export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
-SRC="-h $SRC_H -P $SRC_P -uroot"
+SRC="--ssl-mode=REQUIRED -h $SRC_H -P $SRC_P -uroot"
 # --skip-add-locks: never emit LOCK TABLES ... WRITE (that is what froze coincoin on 10-29)
 OPTS="--single-transaction --quick --set-gtid-purged=OFF --no-tablespaces --skip-add-locks"
 ALL=$(mysql $SRC -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='railway' AND table_type='BASE TABLE'")
@@ -20,10 +22,12 @@ for w in $WINDOW_TABLES; do
   mysqldump $SRC $OPTS --no-create-info --replace --skip-triggers --where="$c >= '$SINCE'" railway "$t" 2>>/tmp/delta.err | mysql -uroot railway 2>>/tmp/delta.err
   echo "$t ($c >= $SINCE): rc=$? t=$(( $(date +%s) - S ))s"
 done
-grep -v "Using a password" /tmp/delta.err | head -5
+if grep -qv "Using a password" /tmp/delta.err; then echo "check /tmp/delta.err"; fi
+diffs=0
 for t in $ALL; do
   case " $SKIP_TABLES " in *" $t "*) continue ;; esac
   a=$(mysql $SRC -N -e "SELECT COUNT(*) FROM railway.\`$t\`"); b=$(mysql -uroot -N -e "SELECT COUNT(*) FROM railway.\`$t\`")
-  [ "$a" != "$b" ] && echo "DIFF $t old=$a new=$b"
+  if [ "$a" != "$b" ]; then echo "DIFF $t old=$a new=$b"; diffs=1; fi
 done
+test "$diffs" = 0 && test -n "$ALL" || exit 1
 echo "delta-done tables=$(echo $ALL | wc -w)"

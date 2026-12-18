@@ -1,3 +1,5 @@
+#!/usr/bin/env bash
+set -eo pipefail
 # Runs in a NEW MySQL container (nohup) AFTER the new app is live. Fills one big log table from the
 # old MySQL without blocking the app:
 #   - --skip-add-locks: no LOCK TABLES ... WRITE (10-29: that lock exhausted coincoin's DB pool for 20 min)
@@ -7,7 +9,7 @@
 # usage: sh mysql_backfill.sh <old_host> <old_port> <table> <column> "<SINCE utc>"
 SRC_H=$1; SRC_P=$2; T=$3; C=$4; SINCE=$5
 export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"
-SRC="-h $SRC_H -P $SRC_P -uroot"
+SRC="--ssl-mode=REQUIRED -h $SRC_H -P $SRC_P -uroot"
 OPTS="--single-transaction --quick --set-gtid-purged=OFF --no-tablespaces --no-create-info --skip-add-locks --skip-triggers"
 L=/tmp/backfill_$T.log
 echo "$(date -u +%T) start since=$SINCE" > "$L"
