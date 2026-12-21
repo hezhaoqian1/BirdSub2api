@@ -5,7 +5,7 @@
 | 功能 | 解决的问题 | 生效路径 | 开关 |
 |---|---|---|---|
 | 自动缓存断点 | OpenAI 协议的客户端（如 Codex）用 Claude 时完全不缓存，每次请求按全价输入计费 | `/v1/responses`、`/v1/chat/completions` → Anthropic API Key 账号 | 默认开；环境变量 `SUB2API_CONVERTED_CACHE_BREAKPOINTS_DISABLED=1` 关闭 |
-| 签名整流 | 上游返回 `Invalid signature in thinking block` 的 400，客户端直接报错 | `/v1/messages`（含自动透传）、`/v1/responses`、`/v1/chat/completions` | 管理后台「设置 → 请求整流器」 |
+| 签名整流 | 上游返回 `Invalid signature in thinking block` 的 400，客户端直接报错 | `/v1/messages`（含自动透传）、`/v1/responses`、`/v1/chat/completions` | 管理后台「设置 → 请求整流器」；单个账号可在「编辑账号 → 签名整流」里例外 |
 
 ## 一、自动缓存断点
 
@@ -99,6 +99,16 @@ GROUP BY 1, 2 ORDER BY n DESC;
 
 - 总开关 + 「Thinking 签名整流」：OAuth 等账号。
 - 「API Key 签名整流」：API Key 账号（中转上游），默认关闭，需要手动开启。可配置额外的匹配关键词。
+
+单个账号可以例外，在「编辑账号 → 签名整流」里选（字段 `accounts.extra.signature_rectifier`）：
+
+| 选项 | 值 | 效果 |
+|---|---|---|
+| 跟随全局（默认） | 不写字段 | 按上面的全局开关 |
+| 关闭 | `disabled` | 这个账号永不整流，签名 400 原样返回。用于 0 注入真假测试账号：全局整流保持开启，只有测试账号能看到上游真实的签名 400 |
+| 始终开启 | `enabled` | 全局总开关或 API Key 签名开关关闭时，这个账号仍然整流（仍需命中签名错误或自定义关键词） |
+
+账号覆盖对 Anthropic 网关的全部路径生效（`/v1/messages` 含自动透传、`/v1/responses`、`/v1/chat/completions`、count_tokens）；Antigravity 平台不受影响，仍只看全局开关。
 
 时间预算：从首次请求发出起 4 分钟内收到 400 才会整流重试（普通重试预算是 10 秒）。混池上游常在池内自己重试 20~50 秒后才返回 400，按 10 秒算整流永远不会触发。客户端已断开时不重试。
 
