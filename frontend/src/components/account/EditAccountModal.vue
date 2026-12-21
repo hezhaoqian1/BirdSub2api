@@ -2533,6 +2533,30 @@
         </div>
       </div>
 
+      <!-- Anthropic API Key 签名整流：按账号覆盖全局开关 -->
+      <div
+        v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.anthropic.signatureRectifier') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.anthropic.signatureRectifierDesc') }}
+            </p>
+          </div>
+          <select
+            v-model="signatureRectifierMode"
+            data-testid="signature-rectifier-mode"
+            class="input w-32 text-sm"
+          >
+            <option value="default">{{ t('admin.accounts.anthropic.signatureRectifierDefault') }}</option>
+            <option value="enabled">{{ t('admin.accounts.anthropic.signatureRectifierEnabled') }}</option>
+            <option value="disabled">{{ t('admin.accounts.anthropic.signatureRectifierDisabled') }}</option>
+          </select>
+        </div>
+      </div>
+
       <div
         v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -4456,6 +4480,8 @@ type CodexVideoReadBridgeMode = 'inherit' | 'enabled' | 'disabled'
 const codexVideoReadBridgeMode = ref<CodexVideoReadBridgeMode>('inherit')
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
+// 签名整流按账号覆盖：default 跟随全局 / enabled 始终整流 / disabled 不整流
+const signatureRectifierMode = ref<'default' | 'enabled' | 'disabled'>('default')
 const anthropicForceUpstreamStreamEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
@@ -5029,6 +5055,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexImageToolMode.value = 'inherit'
   codexVideoReadBridgeMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
+  signatureRectifierMode.value = 'default'
   anthropicForceUpstreamStreamEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
@@ -5115,6 +5142,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
+    const sigMode = extra?.signature_rectifier
+    signatureRectifierMode.value = sigMode === 'enabled' || sigMode === 'disabled' ? sigMode : 'default'
     anthropicForceUpstreamStreamEnabled.value = extra?.anthropic_force_upstream_stream === true
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
@@ -6644,6 +6673,11 @@ const handleSubmit = async () => {
         newExtra.anthropic_force_upstream_stream = true
       } else {
         delete newExtra.anthropic_force_upstream_stream
+      }
+      if (signatureRectifierMode.value === 'default') {
+        delete newExtra.signature_rectifier
+      } else {
+        newExtra.signature_rectifier = signatureRectifierMode.value
       }
       if (anthropicAPIKeyAuthScheme.value === 'authorization_bearer') {
         newExtra.anthropic_apikey_auth_scheme = 'authorization_bearer'

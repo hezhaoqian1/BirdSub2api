@@ -2671,4 +2671,49 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     ).toBe('false')
     wrapper.unmount()
   })
+  it('loads and saves the per-account signature rectifier override for Anthropic API key accounts', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 21,
+      name: 'Claude relay 0注入',
+      platform: 'anthropic',
+      credentials: { api_key: 'sk-ant-test', base_url: 'https://relay.example' },
+      extra: { anthropic_passthrough: true, signature_rectifier: 'disabled' }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="signature-rectifier-mode"]')
+    expect(select.element.value).toBe('disabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.signature_rectifier).toBe('disabled')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.anthropic_passthrough).toBe(true)
+
+    await select.setValue('default')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('signature_rectifier')
+    wrapper.unmount()
+  })
+
+  it('defaults the signature rectifier override to follow-global and can force it on', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 22,
+      name: 'Claude relay',
+      platform: 'anthropic',
+      credentials: { api_key: 'sk-ant-test', base_url: 'https://relay.example' },
+      extra: { signature_rectifier: 'bogus' }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="signature-rectifier-mode"]')
+    expect(select.element.value).toBe('default')
+    await select.setValue('enabled')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.signature_rectifier).toBe('enabled')
+    wrapper.unmount()
+  })
 })

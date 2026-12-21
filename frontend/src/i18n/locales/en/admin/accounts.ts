@@ -865,6 +865,12 @@ export default {
         forceUpstreamStream: 'Force upstream streaming for non-stream requests',
         forceUpstreamStreamDesc:
           'Requires auto passthrough. When enabled, non-streaming client requests are sent upstream as streaming and the gateway assembles the full JSON response, transparently to the client. Use when the upstream sits behind Cloudflare and long non-streaming responses fail with 524 after 120s.',
+        signatureRectifier: 'Signature rectifier',
+        signatureRectifierDesc:
+          'When the upstream returns a thinking-signature 400, strip the historical thinking blocks and retry once on this account. Default follows Settings → Request rectifier; Disabled returns the raw signature 400 for this account (e.g. for zero-injection authenticity tests); Always on rectifies even when the global switch is off.',
+        signatureRectifierDefault: 'Follow global',
+        signatureRectifierEnabled: 'Always on',
+        signatureRectifierDisabled: 'Disabled',
         apiKeyAuthScheme: 'Upstream auth scheme',
         apiKeyAuthSchemeDesc: 'Choose the API key auth header used when forwarding to an Anthropic-compatible upstream. Ollama Cloud uses Authorization: Bearer.',
         apiKeyAuthSchemeXApiKey: 'x-api-key',

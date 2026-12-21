@@ -106,24 +106,43 @@ func sseEventIndex(event map[string]any) (int, bool) {
 // mappedModel 用于按 thinking 协议族分流：passback-required (DeepSeek/Kimi/GLM 等) 上游
 // 的 400 不是签名缺失问题，retry 任何 thinking 变形都会破坏「原样回传」契约——直接透传
 // 错误给客户端。详见 thinking_protocol.go。
+//
+// 账号可通过 extra.signature_rectifier 覆盖全局开关：disabled 永不整流，enabled 无视全局开关
+// 始终整流（仍需命中签名错误模式），default 跟随全局。
 func (s *GatewayService) shouldRectifySignatureError(ctx context.Context, account *Account, respBody []byte, mappedModel string) bool {
 	if !ShouldRectifyThinkingSignatureError(mappedModel) {
 		return false
 	}
+	mode := account.GetSignatureRectifierMode()
+	if mode == SignatureRectifierModeDisabled {
+		return false
+	}
+	forced := mode == SignatureRectifierModeEnabled
 	if account.Type == AccountTypeAPIKey {
 		// API Key 账号：独立开关，一次读取配置
-		settings, err := s.settingService.GetRectifierSettings(ctx)
-		if err != nil || !settings.Enabled || !settings.APIKeySignatureEnabled {
+		var settings *RectifierSettings
+		var err error
+		if s.settingService != nil {
+			settings, err = s.settingService.GetRectifierSettings(ctx)
+		}
+		switchOn := err == nil && settings != nil && settings.Enabled && settings.APIKeySignatureEnabled
+		if !forced && !switchOn {
 			return false
 		}
 		// 先检查内置模式（同 OAuth），再检查自定义关键词
 		if s.isThinkingBlockSignatureError(respBody) {
 			return true
 		}
+		if err != nil || settings == nil {
+			return false
+		}
 		return matchSignaturePatterns(respBody, settings.APIKeySignaturePatterns)
 	}
 	// OAuth/SetupToken/Upstream/Bedrock 等：保持原有行为（内置模式 + 原开关）
-	return s.isThinkingBlockSignatureError(respBody) && s.settingService.IsSignatureRectifierEnabled(ctx)
+	if !s.isThinkingBlockSignatureError(respBody) {
+		return false
+	}
+	return forced || (s.settingService != nil && s.settingService.IsSignatureRectifierEnabled(ctx))
 }
 
 // isSignatureErrorPattern 仅做模式匹配，不检查开关。

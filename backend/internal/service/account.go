@@ -2607,6 +2607,30 @@ func (a *Account) IsAnthropicForceUpstreamStreamEnabled() bool {
 	return ok && enabled
 }
 
+// 签名整流按账号覆盖：accounts.extra.signature_rectifier。
+// 全局整流开关（系统设置 → 请求整流）对所有账号生效；这里允许单个账号例外，
+// 例如「0注入」真假测试账号需要看到上游原始的签名 400，就设为 disabled。
+const (
+	SignatureRectifierModeDefault  = "default"  // 跟随全局开关
+	SignatureRectifierModeEnabled  = "enabled"  // 该账号始终整流（全局签名开关关闭时也生效）
+	SignatureRectifierModeDisabled = "disabled" // 该账号从不整流，签名 400 原样返回给客户端
+)
+
+const signatureRectifierExtraKey = "signature_rectifier"
+
+// GetSignatureRectifierMode 返回账号的签名整流覆盖模式；字段缺失或取值无效时为 default。
+func (a *Account) GetSignatureRectifierMode() string {
+	if a == nil || a.Extra == nil {
+		return SignatureRectifierModeDefault
+	}
+	switch mode, _ := a.Extra[signatureRectifierExtraKey].(string); mode {
+	case SignatureRectifierModeEnabled, SignatureRectifierModeDisabled:
+		return mode
+	default:
+		return SignatureRectifierModeDefault
+	}
+}
+
 // WebSearch 模拟三态常量
 const (
 	WebSearchModeDefault  = "default"  // 跟随渠道配置
