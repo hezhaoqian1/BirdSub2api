@@ -986,7 +986,7 @@ export default {
           '需先开启自动透传。开启后，客户端的非流式请求会以流式方式请求上游，由网关拼成完整 JSON 再返回，客户端无感。用于上游挂在 Cloudflare 后、长输出非流式请求超过 120 秒报 524 的情况。',
         signatureRectifier: '签名整流',
         signatureRectifierDesc:
-          '上游返回 thinking 签名 400 时，是否去掉历史思考块后在本账号重试一次。默认跟随「系统设置 → 请求整流」；选「关闭」则该账号的签名 400 原样返回（适合做 0 注入真假测试的账号）；选「始终开启」则全局开关关闭时该账号也整流。',
+          '上游返回 thinking 签名 400 时，是否去掉历史思考块后在本账号重试一次。默认跟随「系统设置 → 网关服务 → 请求整流器」；选「关闭」则该账号的签名 400 原样返回（适合做 0 注入真假测试的账号）；选「始终开启」则全局开关关闭时该账号也整流。',
         signatureRectifierDefault: '跟随全局',
         signatureRectifierEnabled: '始终开启',
         signatureRectifierDisabled: '关闭',

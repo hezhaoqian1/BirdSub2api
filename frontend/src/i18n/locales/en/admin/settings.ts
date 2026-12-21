@@ -1150,14 +1150,14 @@ export default {
         title: 'Request Rectifier',
         description: 'Automatically fix request parameters and retry when upstream returns specific errors',
         enabled: 'Enable Request Rectifier',
-        enabledHint: 'Master switch - disabling turns off all rectification features',
+        enabledHint: 'Master switch - disabling turns off all rectification features (except accounts whose Signature rectifier is set to Always on)',
         thinkingSignature: 'Thinking Signature Rectifier',
         thinkingSignatureHint: 'Automatically strip signatures and retry when upstream returns thinking block signature validation errors',
         thinkingBudget: 'Thinking Budget Rectifier',
         thinkingBudgetHint: 'Automatically set budget to 32000 and retry when upstream returns budget_tokens constraint error (≥1024)',
         apikeySignature: 'API Key Signature Rectifier',
         apikeySignatureHint:
-          'Automatically strip signatures and retry when API Key accounts receive signature-related errors (built-in patterns always apply)',
+          'Automatically strip signatures and retry when API Key accounts receive signature-related errors (built-in patterns always apply). Individual accounts can override this under Edit Account → Signature rectifier',
         apikeyPatterns: 'Custom Match Patterns',
         apikeyPatternsHint:
           'Additional keywords matched against the response body (case-insensitive). Built-in patterns always apply; use these for supplementary matching.',
