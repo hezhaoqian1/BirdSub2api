@@ -77,11 +77,23 @@ func shouldPreserveOpenAIResponsesNoneReasoningEffort(account *Account) bool {
 	if account.IsOpenAIOAuthLike() {
 		return true
 	}
+	// DeepSeek 原生 Responses 把 none 当作显式的"关闭思考"开关。删掉它等于
+	// 替客户打开思考，还会让强制函数调用（tool_choice 指定函数）被上游拒绝。
+	if isDeepSeekNativeResponsesAccount(account) {
+		return true
+	}
 	if !account.IsOpenAIApiKey() {
 		return false
 	}
 	baseURL := strings.TrimSpace(account.GetCredential("base_url"))
 	return baseURL == "" || isOfficialOpenAIModelsBaseURL(baseURL)
+}
+
+// isDeepSeekNativeResponsesAccount 判断账号是否直连 DeepSeek 自己的 Responses 端点。
+// 该端点的 reasoning.effort 有自己的取值语义（none=关思考，minimal 为独立档位），
+// 不能套用 OpenAI 兼容上游的归一化规则。
+func isDeepSeekNativeResponsesAccount(account *Account) bool {
+	return account != nil && account.Platform == PlatformDeepseek && account.UsesNativeCNResponses()
 }
 
 const openAIRequestBodyJSONValidatedKey = "openai_request_body_json_validated"

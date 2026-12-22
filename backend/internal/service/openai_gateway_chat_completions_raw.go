@@ -215,6 +215,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, upstreamBody)
 	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
 	upstreamBody = clampModelMaxOutputTokens(upstreamBody, chatOutputLimitKeys, upstreamModel, billingModel, originalModel)
+	upstreamBody = normalizeDeepSeekChatMaxTokens(account, upstreamBody)
 
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
 		zap.Int64("account_id", account.ID),
