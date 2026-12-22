@@ -5,6 +5,10 @@ import "strings"
 // kimiPricingModel shares Kimi alias resolution between fallback and default-card policy.
 func kimiPricingModel(model string) string {
 	modelLower := strings.ToLower(strings.TrimSpace(model))
+	// Kimi Code 的高速 ID 对应 K2.7 Code Highspeed，须先于 kimi-for-coding 判定。
+	if kimiModelIDMatches(modelLower, "kimi-for-coding-highspeed") {
+		return "kimi-k2.7-code-highspeed"
+	}
 	if strings.Contains(modelLower, "kimi-for-coding") {
 		return "kimi-for-coding"
 	}
