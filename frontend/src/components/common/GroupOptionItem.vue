@@ -11,6 +11,7 @@
         :platform="platform"
         :subscription-type="subscriptionType"
         :show-rate="false"
+        :truncate="false"
         class="groupOptionItemBadge"
       />
       <!-- Row 2: description with top spacing -->
@@ -140,7 +141,8 @@ const ratePillClass = computed(() => {
 
 <style scoped>
 /* Bold the group name inside GroupBadge when used in dropdown option */
-.groupOptionItemBadge :deep(span.truncate) {
+.groupOptionItemBadge {
   font-weight: 600;
+  text-align: left;
 }
 </style>

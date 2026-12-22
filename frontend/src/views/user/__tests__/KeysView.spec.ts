@@ -736,7 +736,7 @@ describe('user KeysView column settings', () => {
       expect(optionIds(wrapper)).toEqual([2])
     })
 
-    it('resets provider and group when reopening create, and preserves edit options', async () => {
+    it('resets provider and group when reopening create', async () => {
       const wrapper = await openCreate()
       await chooseProvider(wrapper, 'domestic')
       await groupSelect(wrapper).vm.$emit('update:modelValue', 5)
@@ -744,10 +744,38 @@ describe('user KeysView column settings', () => {
       await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
       expect(optionIds(wrapper)).toEqual([1])
       expect(groupSelect(wrapper).props('modelValue')).toBeNull()
-      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+    })
+
+    it('opens edit on the key\'s own provider and restores its group when browsing back', async () => {
+      listKeys.mockResolvedValue({
+        items: [{ ...createApiKey(), group_id: 5, group: availableGroups[4] }],
+        total: 1, page: 1, page_size: 20, pages: 1,
+      })
+      const wrapper = await mountView()
       await getButtonByText(wrapper, 'common.edit').trigger('click')
-      expect(wrapper.find('[data-tour="key-form-provider"]').exists()).toBe(false)
-      expect(optionIds(wrapper)).toHaveLength(12)
+      expect(wrapper.get<HTMLInputElement>('input[value="domestic"]').element.checked).toBe(true)
+      expect(optionIds(wrapper)).toEqual([3, 4, 5, 6])
+      expect(groupSelect(wrapper).props('modelValue')).toBe(5)
+
+      await chooseProvider(wrapper, 'openai')
+      expect(optionIds(wrapper)).toEqual([2])
+      expect(groupSelect(wrapper).props('modelValue')).toBeNull()
+      await wrapper.get('#key-form').trigger('submit')
+      expect(showError).toHaveBeenCalledWith('keys.groupRequired')
+
+      await chooseProvider(wrapper, 'domestic')
+      expect(groupSelect(wrapper).props('modelValue')).toBe(5)
+    })
+
+    it('keeps an unavailable current group untouched when editing', async () => {
+      listKeys.mockResolvedValue({
+        items: [{ ...createApiKey(), group_id: 99, group: { id: 99, name: 'Retired', platform: 'openai' } }],
+        total: 1, page: 1, page_size: 20, pages: 1,
+      })
+      const wrapper = await mountView()
+      await getButtonByText(wrapper, 'common.edit').trigger('click')
+      expect(wrapper.get<HTMLInputElement>('input[value="openai"]').element.checked).toBe(true)
+      expect(groupSelect(wrapper).props('modelValue')).toBe(99)
     })
   })
 
