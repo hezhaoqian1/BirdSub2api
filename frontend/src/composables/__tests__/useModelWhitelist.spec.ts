@@ -16,12 +16,14 @@ describe('useModelWhitelist', () => {
     expect(getModelsByPlatform('antigravity')).not.toContain('gemini-4-argon')
   })
 
-  it('Kimi Coding Plan model options include exact K3.1 IDs', () => {
+  it('Kimi Coding Plan model options include exact K3.1 and K3.2 IDs', () => {
     for (const platform of ['kimi', 'moonshot']) {
       const models = getModelsByPlatform(platform)
       expect(models).toContain('k3.1-pro')
       expect(models).toContain('k3.1-pro-highspeed')
       expect(models).not.toContain('k3.1')
+      expect(models).toContain('k3.2-flash')
+      expect(models).toContain('kimi-k3.2-flash')
     }
   })
 

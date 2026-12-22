@@ -465,9 +465,9 @@ func newConfiguredCodexModelDescriptor(modelID string) configuredCodexModelDescr
 		InputModalities:                   []string{"text"},
 	}
 
-	// K3.1 Pro requires thinking; the generic "none" default is rejected upstream.
+	// K3.1 Pro and K3.2 Flash require thinking; the generic "none" default is rejected upstream.
 	// Source: https://www.kimi.com/code/docs/kimi-code/models.html
-	if isKimiK31Model(modelID) {
+	if isKimiK31Model(modelID) || isKimiK32FlashModel(modelID) {
 		defaultReasoningLevel := "high"
 		descriptor.DefaultReasoningLevel = &defaultReasoningLevel
 		descriptor.SupportedReasoningLevels = []configuredCodexReasoningLevel{

@@ -189,6 +189,7 @@ func TestPricingBoardModelVersionAndSort(t *testing.T) {
 		"claude-opus-4-20250514":   4,
 		"gemini-4-argon":           4,
 		"kimi-k3.1-pro":            3.01,
+		"kimi-k3.2-flash":          3.02,
 		"deepseek-v4.1-flash":      4.01,
 		"gpt-4o-mini":              4,
 		"codex-auto-review":        0,

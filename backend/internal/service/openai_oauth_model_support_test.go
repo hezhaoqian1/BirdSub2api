@@ -32,6 +32,7 @@ func TestIsModelSupported_OpenAIOAuthEmptyMapping_ServableModels(t *testing.T) {
 		"gpt-4o",           // 保守 fail-open：非黑名单模型保持允许
 		"k3.1",             // 未知 K3.1 别名不纳入精确识别，保持 fail-open
 		"k3.1-pro-preview",
+		"k3.2-flash-preview",
 		"my-custom-alias", // 自定义别名可能由渠道级映射在转发前改写，保持允许
 	}
 	for _, model := range servable {
@@ -59,6 +60,9 @@ func TestIsModelSupported_OpenAIOAuthEmptyMapping_RejectsForeignModels(t *testin
 		"k3.1-pro-highspeed",
 		"provider/K3.1-PRO",
 		"provider/k3.1-pro-highspeed",
+		"k3.2-flash",
+		"provider/K3.2-FLASH",
+		"kimi-k3.2-flash",
 		"moonshot-v1-128k",
 		"gemini-3.0-pro",
 		"grok-4",
