@@ -26,6 +26,7 @@ func TestUsageLogRepositoryListWithFiltersBoundedCountSmallResultIsExact(t *test
 	_, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, usagestats.UsageLogFilters{UserID: 43})
 	require.NoError(t, err)
 	require.Equal(t, int64(37), page.Total)
+	require.False(t, page.TotalIsLowerBound)
 	require.Equal(t, 2, page.Pages)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -63,6 +64,7 @@ func TestUsageLogRepositoryListWithFiltersBoundedCountOverLimitFallsBackToHasMor
 	_, page, err := repo.ListWithFilters(context.Background(), pagination.PaginationParams{Page: 1, PageSize: 20}, usagestats.UsageLogFilters{UserID: 43})
 	require.NoError(t, err)
 	require.Equal(t, int64(usageLogBoundedCountLimit+1), page.Total)
+	require.True(t, page.TotalIsLowerBound)
 	require.Equal(t, 501, page.Pages)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -200,6 +200,7 @@
           v-if="pagination.total > 0"
           :page="pagination.page"
           :total="pagination.total"
+          :total-is-lower-bound="pagination.totalIsLowerBound"
           :page-size="pagination.page_size"
           @update:page="handlePageChange"
           @update:pageSize="handlePageSizeChange"
@@ -378,6 +379,7 @@ const pagination = reactive({
   page: 1,
   page_size: getPersistedPageSize(),
   total: 0,
+  totalIsLowerBound: false,
 })
 const sortState = reactive({
   sort_by: 'created_at',
@@ -462,6 +464,7 @@ const loadLogs = async () => {
     if (!controller.signal.aborted) {
       usageLogs.value = res.items
       pagination.total = res.total
+      pagination.totalIsLowerBound = res.total_is_lower_bound === true
     }
   } catch (error: any) {
     if (error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {

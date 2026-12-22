@@ -566,6 +566,22 @@ describe('user UsageView', () => {
     }
   })
 
+  it('marks a capped list total as a lower bound and clears it on an exact page', async () => {
+    query.mockResolvedValueOnce({ items: [usageLog], total: 10001, pages: 501, total_is_lower_bound: true })
+      .mockResolvedValueOnce({ items: [usageLog], total: 37, pages: 2 })
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const pagination = wrapper.getComponent({ name: 'Pagination' })
+    expect(pagination.props('total')).toBe(10001)
+    expect(pagination.props('totalIsLowerBound')).toBe(true)
+
+    pagination.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(pagination.props('total')).toBe(37)
+    expect(pagination.props('totalIsLowerBound')).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps paging past an estimated total until a short page arrives', async () => {
     // 后端对超大结果集只报“至少 10001 条”；实际有 2 个满页 + 1 个零头页。
     const fullPage = Array.from({ length: 1000 }, (_, i) => ({ ...usageLog, id: i + 1 }))

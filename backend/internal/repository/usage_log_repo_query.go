@@ -224,10 +224,11 @@ func (r *usageLogRepository) listUsageLogsWithBoundedPagination(ctx context.Cont
 	if err != nil {
 		return nil, nil, err
 	}
-	// 结果集超过上限：至少报告“上限+1”，让分页器保留已知存在的页码，
+	// 结果集超过上限：至少报告“上限+1”（标记为下限），让分页器保留已知存在的页码，
 	// 翻到更深处时再由“还有下一页”逐步放大。
 	if page.Total < bounded {
 		page = paginationResultFromTotal(bounded, params)
+		page.TotalIsLowerBound = true
 	}
 	return logs, page, nil
 }
