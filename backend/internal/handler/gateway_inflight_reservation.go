@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"strings"
 	"unsafe"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
@@ -128,7 +129,7 @@ func inflightNoop() {}
 // 计费任务会接管一个引用，直到余额缓存实际扣减后才释放。返回的 done 必须 defer 调用
 // （停止续期并归还 handler 引用；没有提交计费任务时即刻释放）。
 // 开关关闭、订阅模式、Redis 故障时返回 no-op（fail-open）；无法定价时默认 fail-open，
-// 配置 fail_closed_on_unpriced=true 时返回 ErrInsufficientBalance。
+// 配置 fail_closed_on_unpriced=true 时返回 ErrUnpricedModelRejected（见 handleUnpricedModelRequest）。
 func reserveInflightBalance(
 	c *gin.Context,
 	billing *service.BillingCacheService,
@@ -165,8 +166,10 @@ func reserveInflightBalanceCtx(
 		return ctx, inflightNoop, nil
 	}
 	estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
-	if !priced && billing.InflightReservationFailClosedOnUnpriced() {
-		return ctx, inflightNoop, service.ErrInsufficientBalance
+	if !priced {
+		if err := handleUnpricedModelRequest(ctx, billing, estimator, apiKey, req.Model); err != nil {
+			return ctx, inflightNoop, err
+		}
 	}
 	if estimate <= 0 {
 		return ctx, inflightNoop, nil
@@ -216,4 +219,52 @@ func grokVoiceInflightEstimate(endpoint string, body []byte) service.InflightEst
 		req.AudioUnits = float64(len(body)) / grokVoiceSTTBytesPerSecond / 3600
 	}
 	return req
+}
+
+// handleUnpricedModelRequest 处理估算不出费用（查不到任何价格）的请求。
+//
+// 只有「分组里确实有账号能服务这个模型」时才算真正的缺价：放行会按 $0 计费，因此推送告警，
+// 并在 fail_closed_on_unpriced=true 时拒绝。分组里没有账号能服务的模型（多半是客户写错模型名）
+// 不在这里处理，继续走选号流程拿到原有的 404。
+func handleUnpricedModelRequest(
+	ctx context.Context,
+	billing *service.BillingCacheService,
+	estimator inflightReservationEstimator,
+	apiKey *service.APIKey,
+	model string,
+) error {
+	if billing == nil || apiKey == nil || apiKey.User == nil || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	if !unpricedModelServable(ctx, estimator, apiKey, model) {
+		return nil
+	}
+	rejected := billing.InflightReservationFailClosedOnUnpriced()
+	ev := service.UnpricedModelEvent{Model: model, UserID: apiKey.User.ID, Rejected: rejected}
+	if apiKey.GroupID != nil {
+		ev.GroupID = *apiKey.GroupID
+	}
+	if apiKey.Group != nil {
+		ev.GroupName = apiKey.Group.Name
+	}
+	billing.ReportUnpricedModel(ev)
+	if rejected {
+		return service.ErrUnpricedModelRejected
+	}
+	return nil
+}
+
+// unpricedModelServable 判断分组里是否有持久可调度的账号支持该模型。
+// 无法判断（估算器不支持诊断、缺分组信息、查询失败）时按「能服务」处理，保持 fail-closed 语义。
+func unpricedModelServable(ctx context.Context, estimator inflightReservationEstimator, apiKey *service.APIKey, model string) bool {
+	diag, ok := estimator.(service.ModelAvailabilityDiagnoser)
+	if !ok || apiKey.GroupID == nil || apiKey.Group == nil {
+		return true
+	}
+	platform := apiKey.Group.Platform
+	if resolved, ok := service.ResolvedTargetPlatformFromContext(ctx); ok && strings.TrimSpace(resolved) != "" {
+		platform = resolved
+	}
+	result := diag.DiagnoseModelAvailabilityForPlatform(ctx, apiKey.GroupID, model, platform)
+	return result.HasAccountsInPool && result.HasModelSupport
 }

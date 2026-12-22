@@ -2865,6 +2865,10 @@ func billingErrorDetails(err error) (status int, code, message string, retryAfte
 		}
 		return http.StatusServiceUnavailable, "billing_service_error", msg, 0
 	}
+	if errors.Is(err, service.ErrUnpricedModelRejected) {
+		// 模型能服务但没有价格：对客户表现为模型暂未开放，不是余额问题。
+		return http.StatusServiceUnavailable, "api_error", pkgerrors.Message(err), 0
+	}
 	if errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) {
 		msg := pkgerrors.Message(err)
 		return http.StatusTooManyRequests, "rate_limit_exceeded", msg, 0

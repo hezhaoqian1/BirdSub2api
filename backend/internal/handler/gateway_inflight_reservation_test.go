@@ -78,7 +78,93 @@ func TestReserveInflightBalance_UnpricedFailOpenByDefaultFailClosedOptIn(t *test
 
 	cfg.Billing.InflightReservation.FailClosedOnUnpriced = true
 	_, err = reserveInflightBalance(newInflightTestGinContext(), billing, est, apiKey, nil, tokenInflightEstimate("unknown", nil))
-	require.ErrorIs(t, err, service.ErrInsufficientBalance)
+	require.ErrorIs(t, err, service.ErrUnpricedModelRejected)
+	require.NotErrorIs(t, err, service.ErrInsufficientBalance, "缺价不能报成余额不足")
+
+	status, code, message, _ := billingErrorDetails(err)
+	require.Equal(t, http.StatusServiceUnavailable, status)
+	require.Equal(t, "api_error", code)
+	require.Contains(t, message, "该模型暂未开放")
+	require.NotContains(t, message, "pric")
+}
+
+// diagnosingEstimator 估算不出价格，并按配置回答「分组里有没有账号能服务这个模型」。
+type diagnosingEstimator struct {
+	countingEstimator
+	diag      service.ModelAvailabilityDiagnosis
+	platforms []string
+}
+
+func (e *diagnosingEstimator) DiagnoseModelAvailabilityForPlatform(_ context.Context, _ *int64, _ string, platform string) service.ModelAvailabilityDiagnosis {
+	e.platforms = append(e.platforms, platform)
+	return e.diag
+}
+
+type recordingUnpricedNotifier struct {
+	mu     sync.Mutex
+	events []service.UnpricedModelEvent
+}
+
+func (r *recordingUnpricedNotifier) NotifyUnpricedModel(ev service.UnpricedModelEvent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, ev)
+}
+
+func TestReserveInflightBalance_UnpricedOnlyRejectsServableModels(t *testing.T) {
+	cache := newHandlerInflightCache(10)
+	cfg := &config.Config{}
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60, FailClosedOnUnpriced: true}
+	billing := service.NewBillingCacheService(cache, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	rec := &recordingUnpricedNotifier{}
+	billing.SetUnpricedModelNotifier(rec)
+	t.Cleanup(func() { billing.SetUnpricedModelNotifier(nil) })
+
+	groupID := int64(42)
+	apiKey := &service.APIKey{
+		User:    &service.User{ID: 7},
+		GroupID: &groupID,
+		Group:   &service.Group{ID: groupID, Name: "国产模型", Platform: service.PlatformOpenAI},
+	}
+
+	// 分组里没有账号支持该模型（客户写错模型名）：不在这里拦，交给选号流程返回原有的 404，也不告警。
+	typo := &diagnosingEstimator{diag: service.ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: false}}
+	done, err := reserveInflightBalance(newInflightTestGinContext(), billing, typo, apiKey, nil, tokenInflightEstimate("chat-latest", nil))
+	require.NoError(t, err)
+	done()
+	require.Equal(t, []string{service.PlatformOpenAI}, typo.platforms)
+	require.Empty(t, rec.events)
+
+	// 分组里一个可用账号都没有：同样放给选号流程。
+	empty := &diagnosingEstimator{}
+	done, err = reserveInflightBalance(newInflightTestGinContext(), billing, empty, apiKey, nil, tokenInflightEstimate("new-model", nil))
+	require.NoError(t, err)
+	done()
+	require.Empty(t, rec.events)
+
+	// 有账号能服务但没有价格：拒绝并告警。
+	servable := &diagnosingEstimator{diag: service.ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}}
+	_, err = reserveInflightBalance(newInflightTestGinContext(), billing, servable, apiKey, nil, tokenInflightEstimate("new-model", nil))
+	require.ErrorIs(t, err, service.ErrUnpricedModelRejected)
+	require.Len(t, rec.events, 1)
+	require.Equal(t, service.UnpricedModelEvent{Model: "new-model", GroupID: 42, GroupName: "国产模型", UserID: 7, Rejected: true, At: rec.events[0].At}, rec.events[0])
+
+	// 关闭拦截：放行，但仍然告警（正在按 $0 计费）。
+	cfg.Billing.InflightReservation.FailClosedOnUnpriced = false
+	done, err = reserveInflightBalance(newInflightTestGinContext(), billing, servable, apiKey, nil, tokenInflightEstimate("new-model", nil))
+	require.NoError(t, err)
+	done()
+	require.Len(t, rec.events, 2)
+	require.False(t, rec.events[1].Rejected)
+
+	// 有价格的请求不触发诊断。
+	priced := &diagnosingEstimator{countingEstimator: countingEstimator{priced: true, cost: 0.01}}
+	done, err = reserveInflightBalance(newInflightTestGinContext(), billing, priced, apiKey, nil, tokenInflightEstimate("priced-model", nil))
+	require.NoError(t, err)
+	done()
+	require.Empty(t, priced.platforms)
+	require.Len(t, rec.events, 2)
 }
 
 // handlerInflightCache 内存版余额缓存 + 在途预留（语义同 Redis Lua）。

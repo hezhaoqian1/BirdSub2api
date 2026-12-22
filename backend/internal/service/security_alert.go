@@ -312,8 +312,9 @@ func (d securityAlertDraft) body() string {
 }
 
 type securityObservation struct {
-	audit  *AuditLog
-	access *SecurityAdminAccess
+	audit    *AuditLog
+	access   *SecurityAdminAccess
+	unpriced *UnpricedModelEvent
 }
 
 type securityAlertSender interface {
@@ -557,6 +558,9 @@ func (s *SecurityAlertService) handleObservation(ctx context.Context, obs securi
 	}
 	if obs.audit != nil {
 		drafts = append(drafts, evaluateAuditRecord(snap, obs.audit)...)
+	}
+	if obs.unpriced != nil {
+		drafts = append(drafts, evaluateUnpricedModel(snap, *obs.unpriced))
 	}
 	for _, d := range drafts {
 		if err := s.emit(ctx, d); err != nil {
