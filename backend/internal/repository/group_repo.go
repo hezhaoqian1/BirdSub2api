@@ -76,7 +76,30 @@ func newGroupRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor) *groupRep
 	return &groupRepository{client: client, sql: sqlq}
 }
 
+// groupSortOrderStep 与后台拖拽排序写入的间隔一致。
+const groupSortOrderStep = 10
+
+// assignTrailingSortOrder 让未指定排序的新分组排到末尾。
+// 沿用零值会让每个新分组都挤到所有已排序分组的最前面，手工排好的顺序很快又乱。
+func (r *groupRepository) assignTrailingSortOrder(ctx context.Context, groupIn *service.Group) error {
+	if groupIn == nil || groupIn.SortOrder != 0 {
+		return nil
+	}
+	var maxSortOrder int
+	if err := scanSingleRow(ctx, r.sql,
+		`SELECT COALESCE(MAX(sort_order), 0) FROM groups WHERE deleted_at IS NULL`,
+		nil, &maxSortOrder,
+	); err != nil {
+		return fmt.Errorf("query max group sort order: %w", err)
+	}
+	groupIn.SortOrder = maxSortOrder + groupSortOrderStep
+	return nil
+}
+
 func (r *groupRepository) Create(ctx context.Context, groupIn *service.Group) error {
+	if err := r.assignTrailingSortOrder(ctx, groupIn); err != nil {
+		return err
+	}
 	if err := createGroupRecord(ctx, r.client, groupIn); err != nil {
 		return err
 	}

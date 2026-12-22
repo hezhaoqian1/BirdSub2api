@@ -121,6 +121,34 @@ func (s *GroupRepoSuite) TestCreate() {
 	s.Require().Equal("test-create", got.Name)
 }
 
+func (s *GroupRepoSuite) TestCreateAppendsAfterExistingSortOrders() {
+	newGroup := func(name string, sortOrder int) *service.Group {
+		return &service.Group{
+			Name:             name,
+			Platform:         service.PlatformAnthropic,
+			RateMultiplier:   1.0,
+			Status:           service.StatusActive,
+			SubscriptionType: service.SubscriptionTypeStandard,
+			SortOrder:        sortOrder,
+		}
+	}
+
+	last := newGroup("sort-last", 5000)
+	s.Require().NoError(s.repo.Create(s.ctx, last))
+	appended := newGroup("sort-appended", 0)
+	s.Require().NoError(s.repo.Create(s.ctx, appended))
+	explicit := newGroup("sort-explicit", 7)
+	s.Require().NoError(s.repo.Create(s.ctx, explicit))
+
+	got, err := s.repo.GetByID(s.ctx, appended.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(5010, got.SortOrder, "unspecified order goes to the end, not the front")
+	s.Require().Equal(5010, appended.SortOrder, "input reflects the stored order")
+	got, err = s.repo.GetByID(s.ctx, explicit.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(7, got.SortOrder, "explicit order is preserved")
+}
+
 func (s *GroupRepoSuite) TestCreateFromSourcePreservesPriorityAndFiltersIneligibleAccounts() {
 	source := &service.Group{
 		Name:             "duplicate-source",
