@@ -288,3 +288,11 @@ func TestWebSearch_RejectsWhenInflightExceedsBalance(t *testing.T) {
 	require.Contains(t, w.Body.String(), "balance")
 	require.Equal(t, 1, cache.count(), "rejected request must not leave a reservation behind")
 }
+
+// 错误脱敏中间件靠这个键拿请求体引用，用来保留客户自己发来的网址；两边必须一致。
+func TestClientErrorPrivacyRequestBodyKeyMatchesOpsHolderKey(t *testing.T) {
+	require.Equal(t, opsRequestBodyHolderKey, middleware2.ClientErrorPrivacyRequestBodyKey)
+	var holder any = &opsRequestBodyHolder{}
+	_, ok := holder.(interface{ Bytes() []byte })
+	require.True(t, ok)
+}

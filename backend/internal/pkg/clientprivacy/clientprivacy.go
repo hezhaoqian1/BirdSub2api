@@ -88,8 +88,24 @@ func IsRelayErrorType(value string) bool {
 	return ok
 }
 
+// Options 调整清理行为。
+type Options struct {
+	// Keep 报告某个网址/主机名/邮箱/IP 是否是客户端自己在请求里发来的。
+	// 客户自己发的内容对客户不是秘密，报错里原样保留（例如"图片地址下载失败"）。
+	Keep func(literal string) bool
+}
+
+func (o Options) keep(literal string) bool {
+	return o.Keep != nil && literal != "" && o.Keep(literal)
+}
+
 // Text 清理一段返回给客户端的错误文本。没有命中任何上游痕迹时原样返回。
 func Text(input string) string {
+	return TextWith(input, Options{})
+}
+
+// TextWith 同 Text，可带选项。
+func TextWith(input string, opts Options) string {
 	if input == "" || !mayContainTrace(input) {
 		return input
 	}
@@ -100,26 +116,33 @@ func Text(input string) string {
 	out = relayRequestIDPattern.ReplaceAllString(out, "")
 	out = includeRequestIDPattern.ReplaceAllString(out, "")
 	out = urlPattern.ReplaceAllStringFunc(out, func(raw string) string {
-		if isOfficialHost(urlHost(raw)) {
+		// 句末标点不属于网址。
+		core := strings.TrimRight(raw, ".,;:!?")
+		if isOfficialHost(urlHost(core)) || opts.keep(core) {
 			return raw
 		}
-		return redacted
+		return redacted + raw[len(core):]
 	})
 	out = hostDiagnosticPattern.ReplaceAllStringFunc(out, func(match string) string {
 		groups := hostDiagnosticPattern.FindStringSubmatch(match)
-		if len(groups) != 3 || isOfficialHost(groups[2]) {
+		if len(groups) != 3 || isOfficialHost(groups[2]) || opts.keep(groups[2]) {
 			return match
 		}
 		return groups[1] + redacted
 	})
 	out = emailPattern.ReplaceAllStringFunc(out, func(match string) string {
 		groups := emailPattern.FindStringSubmatch(match)
-		if len(groups) == 2 && isOfficialHost(groups[1]) {
+		if (len(groups) == 2 && isOfficialHost(groups[1])) || opts.keep(match) {
 			return match
 		}
 		return redacted
 	})
-	out = ipv4Pattern.ReplaceAllString(out, redacted)
+	out = ipv4Pattern.ReplaceAllStringFunc(out, func(match string) string {
+		if opts.keep(match) {
+			return match
+		}
+		return redacted
+	})
 	out = secretPattern.ReplaceAllString(out, redacted)
 	out = qqPattern.ReplaceAllString(out, redacted)
 	out = wechatPattern.ReplaceAllString(out, redacted)

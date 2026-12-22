@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bufio"
+	"bytes"
 	"net"
 	"net/http"
 	"strings"
@@ -26,7 +27,7 @@ func ClientErrorPrivacy(enabled bool, next gin.HandlerFunc) gin.HandlerFunc {
 	}
 	return func(c *gin.Context) {
 		original := c.Writer
-		w := &clientErrorPrivacyWriter{ResponseWriter: original}
+		w := &clientErrorPrivacyWriter{ResponseWriter: original, c: c}
 		c.Writer = w
 		defer func() {
 			w.finish()
@@ -46,8 +47,13 @@ const (
 	clientErrorPrivacyBuffering
 )
 
+// ClientErrorPrivacyRequestBodyKey 是运维错误记录在 gin 上下文里保存请求体引用的键
+// （handler.opsRequestBodyHolderKey，开启「报错时记录请求体」时才有）。
+const ClientErrorPrivacyRequestBodyKey = "ops_request_body_holder"
+
 type clientErrorPrivacyWriter struct {
 	gin.ResponseWriter
+	c    *gin.Context
 	mode clientErrorPrivacyMode
 	buf  []byte
 	// headerDeferred 记录缓冲期间是否有人要求立即写出响应头。
@@ -147,7 +153,7 @@ func (w *clientErrorPrivacyWriter) flushBuffered(sanitize bool) error {
 	w.buf = nil
 	w.mode = clientErrorPrivacyPassthrough
 	if sanitize && len(body) > 0 {
-		if cleaned, changed := clientprivacy.ErrorBody(body); changed {
+		if cleaned, changed := clientprivacy.ErrorBodyWith(body, w.privacyOptions()); changed {
 			body = cleaned
 			// 长度变了，沿用上游/处理器写下的 Content-Length 会截断或挂起响应。
 			w.Header().Del("Content-Length")
@@ -161,4 +167,34 @@ func (w *clientErrorPrivacyWriter) flushBuffered(sanitize bool) error {
 	}
 	_, err := w.ResponseWriter.Write(body)
 	return err
+}
+
+// privacyOptions 让清理保留客户端自己在请求体里发来的网址/主机/IP：
+// 对客户不是秘密，去掉反而妨碍排查（如"图片地址下载失败"）。拿不到请求体时不保留。
+func (w *clientErrorPrivacyWriter) privacyOptions() clientprivacy.Options {
+	if w.c == nil {
+		return clientprivacy.Options{}
+	}
+	value, ok := w.c.Get(ClientErrorPrivacyRequestBodyKey)
+	if !ok {
+		return clientprivacy.Options{}
+	}
+	holder, ok := value.(interface{ Bytes() []byte })
+	if !ok {
+		return clientprivacy.Options{}
+	}
+	requestBody := holder.Bytes()
+	if len(requestBody) == 0 {
+		return clientprivacy.Options{}
+	}
+	return clientprivacy.Options{Keep: func(literal string) bool {
+		if bytes.Contains(requestBody, []byte(literal)) {
+			return true
+		}
+		// 部分客户端的 JSON 编码器会把 "/" 写成 "\/"。
+		if strings.Contains(literal, "/") {
+			return bytes.Contains(requestBody, []byte(strings.ReplaceAll(literal, "/", `\/`)))
+		}
+		return false
+	}}
 }

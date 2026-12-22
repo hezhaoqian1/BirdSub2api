@@ -147,3 +147,19 @@ func TestClientErrorPrivacyDisabled(t *testing.T) {
 	})
 	require.Equal(t, leakyErrorBody, rec.Body.String())
 }
+
+type fakeRequestBodyHolder []byte
+
+func (h fakeRequestBodyHolder) Bytes() []byte { return h }
+
+func TestClientErrorPrivacyKeepsURLsTheClientSent(t *testing.T) {
+	requestBody := `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https:\/\/cdn.customer.example\/a.png"}}]}]}`
+	errorBody := `{"error":{"message":"Error while downloading https://cdn.customer.example/a.png. Upstream https://api.some-relay.xyz/v1 said no."}}`
+	rec, _ := runClientErrorPrivacy(t, true, func(c *gin.Context) {
+		c.Set(ClientErrorPrivacyRequestBodyKey, fakeRequestBodyHolder(requestBody))
+		c.Data(http.StatusBadRequest, "application/json", []byte(errorBody))
+	})
+	require.Equal(t,
+		`{"error":{"message":"Error while downloading https://cdn.customer.example/a.png. Upstream [redacted] said no."}}`,
+		rec.Body.String())
+}

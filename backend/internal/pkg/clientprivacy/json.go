@@ -10,18 +10,23 @@ import (
 // 结构和键顺序都不动）；非 JSON 的纯文本整体按 Text 处理。
 // 第二个返回值报告是否发生了改写；未改写时返回原切片。
 func ErrorBody(body []byte) ([]byte, bool) {
+	return ErrorBodyWith(body, Options{})
+}
+
+// ErrorBodyWith 同 ErrorBody，可带选项。
+func ErrorBodyWith(body []byte, opts Options) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || !utf8.Valid(body) {
 		return body, false
 	}
 	if (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed) {
-		return rewriteJSONStringValues(body)
+		return rewriteJSONStringValues(body, opts)
 	}
 	if trimmed[0] == '<' {
 		// HTML 错误页不解析。
 		return body, false
 	}
-	cleaned := Text(string(body))
+	cleaned := TextWith(string(body), opts)
 	if cleaned == string(body) {
 		return body, false
 	}
@@ -30,7 +35,7 @@ func ErrorBody(body []byte) ([]byte, bool) {
 
 // rewriteJSONStringValues 扫描一份合法 JSON，对每个字符串值应用 Text / 类型归一，
 // 只替换发生变化的字面量，其余字节原样拷贝。
-func rewriteJSONStringValues(body []byte) ([]byte, bool) {
+func rewriteJSONStringValues(body []byte, opts Options) ([]byte, bool) {
 	var out []byte
 	last := 0
 	changed := false
@@ -49,7 +54,7 @@ func rewriteJSONStringValues(body []byte) ([]byte, bool) {
 		}
 		isKey := next < len(body) && body[next] == ':'
 		if !isKey {
-			if replacement, ok := rewriteJSONStringLiteral(literal); ok {
+			if replacement, ok := rewriteJSONStringLiteral(literal, opts); ok {
 				if !changed {
 					out = make([]byte, 0, len(body))
 					changed = true
@@ -81,12 +86,12 @@ func jsonStringEnd(body []byte, start int) int {
 	return -1
 }
 
-func rewriteJSONStringLiteral(literal []byte) ([]byte, bool) {
+func rewriteJSONStringLiteral(literal []byte, opts Options) ([]byte, bool) {
 	var value string
 	if err := json.Unmarshal(literal, &value); err != nil {
 		return nil, false
 	}
-	cleaned := Text(value)
+	cleaned := TextWith(value, opts)
 	if IsRelayErrorType(value) {
 		cleaned = "upstream_error"
 	}

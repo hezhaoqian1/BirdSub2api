@@ -102,3 +102,32 @@ func TestErrorBodyHandlesEscapesAndNonJSON(t *testing.T) {
 		require.Equal(t, raw, string(out))
 	}
 }
+
+// 客户自己在请求里发来的网址/主机/IP 不是秘密，报错里保留；上游的照样去掉。
+func TestTextWithKeepsWhatTheClientSent(t *testing.T) {
+	sent := map[string]bool{
+		"https://cdn.customer.example/a.png": true,
+		"mcp.customer.example:8443":          true,
+		"203.0.113.9":                        true,
+	}
+	opts := Options{Keep: func(literal string) bool { return sent[literal] }}
+
+	msg := "Error while downloading https://cdn.customer.example/a.png."
+	require.Equal(t, msg, TextWith(msg, opts))
+	require.Equal(t, "Error while downloading [redacted].", Text(msg))
+
+	msg = "dial tcp: lookup mcp.customer.example:8443: no such host"
+	require.Equal(t, msg, TextWith(msg, opts))
+
+	require.Equal(t,
+		"callback 203.0.113.9 refused; relayed via [redacted] and [redacted]",
+		TextWith("callback 203.0.113.9 refused; relayed via 198.51.100.7 and https://api.some-relay.xyz/v1", opts))
+
+	// 账号侧原文、请求号后缀不受 Keep 影响。
+	require.Equal(t, AccountSideMessage, TextWith("Arrearage https://cdn.customer.example/a.png", opts))
+	require.Equal(t, "bad image", TextWith("bad image (request id: 2026121700350112)", opts))
+
+	out, changed := ErrorBodyWith([]byte(`{"error":{"message":"Error while downloading https://cdn.customer.example/a.png. (request id: 2026121700350112)"}}`), opts)
+	require.True(t, changed)
+	require.Equal(t, `{"error":{"message":"Error while downloading https://cdn.customer.example/a.png."}}`, string(out))
+}
