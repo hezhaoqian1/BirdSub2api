@@ -13,6 +13,7 @@ from pathlib import Path
 CST = dt.timezone(dt.timedelta(hours=8))
 COIN = ("api.birdapi.ai", "birdapi.ai", "hk.birdapi.ai")
 LONG = "api.birdbirdapi.com:30373"
+LONG_443 = "api.birdbirdapi.com"
 PULSE = "/.well-known/hk-monitor-pulse"
 DAY = 86400
 GIB = 1024**3
@@ -163,9 +164,9 @@ def probe(host, path="/health"):
 
 
 def external():
-    targets = [(host, "/health") for host in (*COIN, LONG)] + [(COIN[2], PULSE)]
+    targets = [(host, "/health") for host in (*COIN, LONG, LONG_443)] + [(COIN[2], PULSE)]
     for attempt in range(2):
-        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
             results = list(pool.map(lambda t: probe(*t), targets))
         targets = [t for t, ok in zip(targets, results) if not ok]
         if not targets:

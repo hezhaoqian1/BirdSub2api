@@ -16,9 +16,10 @@ import (
 // The HK relay publishes only fixed severity codes. Never copy remote text into the outbox.
 const hkKind = "hk_entry"
 const hkLong = "api.birdbirdapi.com:30373"
+const hkLong443 = "api.birdbirdapi.com"
 const hkPulse = "hk.birdapi.ai/.well-known/hk-monitor-pulse"
 
-var hkSites = []string{"api.birdapi.ai", "birdapi.ai", "hk.birdapi.ai", hkLong}
+var hkSites = []string{"api.birdapi.ai", "birdapi.ai", "hk.birdapi.ai", hkLong, hkLong443}
 var hkRules = []struct{ key, title, warning, critical string }{
 	{"bandwidth", "出站带宽", "持续 5 分钟达到套餐峰值的 80%，请检查大文件和客户延迟", ""},
 	{"disk", "根分区使用率", "持续 15 分钟 ≥85%，请检查日志占用", ""},
@@ -67,7 +68,7 @@ func hkProbe(ctx context.Context, client *http.Client, target string, now time.T
 		return result
 	}
 	if target != hkPulse {
-		result.ok = payload.Status == "ok" && (target == hkLong+"/health" || payload.Service == "coincoin-proxy")
+		result.ok = payload.Status == "ok" && (target == hkLong+"/health" || target == hkLong443+"/health" || payload.Service == "coincoin-proxy")
 		return result
 	}
 	age := now.Sub(time.Unix(payload.At, 0))

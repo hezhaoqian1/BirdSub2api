@@ -98,5 +98,5 @@ class Public(unittest.TestCase):
         probe.side_effect = lambda h, p: h != m.LONG
         with self.assertRaises(SystemExit):
             m.external()
-        self.assertEqual(probe.call_count, 6)
+        self.assertEqual(probe.call_count, 7)
         sleep.assert_called_once_with(30)
