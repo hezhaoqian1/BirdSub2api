@@ -249,12 +249,12 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				message := cls.Message
 				if !cls.ModelNotFound {
 					logNoAvailableAccounts(c, err)
-					message = noAvailableAccountsClientMessage
+					cls.Message = noAvailableAccountsClientMessage
 				}
-				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, message)
+				cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
+				h.chatCompletionsErrorResponse(c, cls.Status, cls.ErrType, cls.Message)
 				return
 			}
 			action := fs.HandleSelectionExhausted(c.Request.Context())
