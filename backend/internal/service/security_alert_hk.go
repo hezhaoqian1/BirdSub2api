@@ -20,10 +20,10 @@ const hkPulse = "hk.birdapi.ai/.well-known/hk-monitor-pulse"
 
 var hkSites = []string{"api.birdapi.ai", "birdapi.ai", "hk.birdapi.ai", hkLong}
 var hkRules = []struct{ key, title, warning, critical string }{
-	{"bandwidth", "出站带宽", "持续 5 分钟 ≥24 Mbps，请检查大文件和客户延迟", ""},
+	{"bandwidth", "出站带宽", "持续 5 分钟达到套餐峰值的 80%，请检查大文件和客户延迟", ""},
 	{"disk", "根分区使用率", "持续 15 分钟 ≥85%，请检查日志占用", ""},
-	{"traffic", "网卡出站估算（滚动 31 天，非腾讯云账单）", "达到 2048 GiB 的 85%，请核对流量包", "达到 2048 GiB 的 95%，请立即核对流量包"},
-	{"trend", "24 小时出站", "连续两次超出日预算 66.1 GiB", ""},
+	{"traffic", "网卡出站估算（滚动 31 天，非腾讯云账单）", "达到套餐月流量的 85%，请核对流量包", "达到套餐月流量的 95%，请立即核对流量包"},
+	{"trend", "24 小时出站", "连续两次超出套餐月流量的日均预算", ""},
 	{"renewal", "主机登记到期日", "剩余不超过 14 天，请核对续费和 HK_EXPIRY", "剩余不超过 3 天或已过期，请立即核对续费"},
 }
 

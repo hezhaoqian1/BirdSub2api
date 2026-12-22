@@ -16,6 +16,9 @@ LONG = "api.birdbirdapi.com:30373"
 PULSE = "/.well-known/hk-monitor-pulse"
 DAY = 86400
 GIB = 1024**3
+# Plan limits come from host.env. HK_QUOTA_GIB=0 means unlimited traffic.
+PEAK = float(os.environ.get("HK_PEAK_MBPS", "30"))
+QUOTA = float(os.environ.get("HK_QUOTA_GIB", "2048"))
 
 
 def atomic(path, data):
@@ -64,13 +67,13 @@ def sample(state, now, boot, tx, disk, expiry):
         sustained(
             state,
             "出站带宽",
-            mbps >= 24,
-            mbps < 21,
+            mbps >= PEAK * 0.8,
+            mbps < PEAK * 0.7,
             300,
             600,
             now,
             lines,
-            f"{mbps:.1f} / 30 Mbps，检查大文件和请求延迟",
+            f"{mbps:.1f} / {PEAK:.0f} Mbps，检查大文件和请求延迟",
         )
     sustained(
         state, "磁盘", disk >= 0.85, disk < 0.80, 900, 300, now, lines, f"根分区 {disk:.0%}，检查日志占用"
@@ -83,12 +86,12 @@ def sample(state, now, boot, tx, disk, expiry):
         if int(key) < hour - 31 * 24:
             del history[key]
     used = sum(history.values()) / GIB
-    ratio = used / 2048
+    ratio = used / QUOTA if QUOTA else 0
     incident(
         state,
         "流量估算",
         2 if ratio >= 0.95 else int(ratio >= 0.85),
-        f"近 31 天出站约 {used:.1f} / 2048 GiB，请核对腾讯云流量包",
+        f"近 31 天出站约 {used:.1f} / {QUOTA:.0f} GiB，请核对腾讯云流量包",
         now,
         lines,
     )
@@ -96,12 +99,12 @@ def sample(state, now, boot, tx, disk, expiry):
     if hour != state.get("checked_hour") and hour - state.setdefault("start_hour", hour) >= 25:
         state["checked_hour"] = hour
         used_day = sum(history.get(str(i), 0) for i in range(hour - 24, hour)) / GIB
-        state["over"] = min(2, state.get("over", 0) + 1) if used_day * 31 > 2048 else 0
+        state["over"] = min(2, state.get("over", 0) + 1) if QUOTA and used_day * 31 > QUOTA else 0
         incident(
             state,
             "出站趋势",
             int(state["over"] == 2),
-            f"过去 24 小时约 {used_day:.1f} GiB，31 天日均预算 66.1 GiB",
+            f"过去 24 小时约 {used_day:.1f} GiB，31 天日均预算 {QUOTA / 31:.1f} GiB",
             now,
             lines,
         )
