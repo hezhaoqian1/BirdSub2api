@@ -12,7 +12,7 @@
 | kimi-k3.1-pro-highspeed | $26 | $136 | $1.3 |
 | kimi-k3、k3、k3-256k | $20 | $100 | $2 |
 | kimi-k2.7-code | $6.5 | $27 | $1.3 |
-| kimi-k2.7-code-highspeed | $13 | $54 | $2.6 |
+| kimi-k2.7-code-highspeed、kimi-for-coding-highspeed | $13 | $54 | $2.6 |
 | kimi-k2.6、kimi-for-coding | $6.5 | $27 | $1.1 |
 | kimi-k2.5（历史价） | $4 | $21 | $0.7 |
 | kimi-k2、kimi-k2-thinking（历史价） | $4 | $16 | $1 |
