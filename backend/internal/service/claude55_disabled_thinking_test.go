@@ -35,6 +35,27 @@ func TestAdaptThinkingToClaude55_DisabledDegrades(t *testing.T) {
 			wantEffort: "high",
 		},
 		{
+			name:       "opus 5.6 disabled becomes adaptive medium",
+			model:      "claude-opus-5-6",
+			body:       `{"model":"claude-opus-5-6","thinking":{"type":"disabled","budget_tokens":4096}}`,
+			wantType:   "adaptive",
+			wantEffort: "medium",
+		},
+		{
+			name:       "opus 5.6 keeps explicit effort",
+			model:      "claude-opus-5-6",
+			body:       `{"model":"claude-opus-5-6","thinking":{"type":"disabled"},"output_config":{"effort":"low"}}`,
+			wantType:   "adaptive",
+			wantEffort: "low",
+		},
+		{
+			name:       "sonnet 5.6 has no between_tools and becomes adaptive medium",
+			model:      "claude-sonnet-5-6",
+			body:       `{"model":"claude-sonnet-5-6","thinking":{"type":"disabled"}}`,
+			wantType:   "adaptive",
+			wantEffort: "medium",
+		},
+		{
 			name:       "fable 5.2 disabled becomes adaptive medium",
 			model:      "claude-fable-5-2",
 			body:       `{"model":"claude-fable-5-2","thinking":{"type":"disabled"}}`,
@@ -107,10 +128,12 @@ func TestSanitizeClaudeOpus55DirectRequest_DegradesDisabledThinking(t *testing.T
 	require.Equal(t, "medium", gjson.GetBytes(got, "output_config.effort").String())
 }
 
-// Validation must accept disabled for every 5.5-family model; the degradation
+// Validation must accept disabled for every 5.5 / 5.6 model; the degradation
 // happens on the forwarding path.
 func TestValidateClaude55Request_AcceptsDisabled(t *testing.T) {
 	for _, model := range []string{
+		"claude-opus-5-6",
+		"claude-sonnet-5-6",
 		"claude-opus-5-5",
 		"claude-sonnet-5-5",
 		"claude-fable-5-2",
@@ -119,4 +142,25 @@ func TestValidateClaude55Request_AcceptsDisabled(t *testing.T) {
 		body := []byte(`{"model":"` + model + `","max_tokens":1024,"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`)
 		require.NoError(t, validateClaude55Request(body, model), model)
 	}
+}
+
+// budget_tokens is only tolerated together with disabled, where the degradation
+// removes it; the other 5.6 restrictions stay a local 400.
+func TestValidateClaude56Request_DisabledWithBudget(t *testing.T) {
+	const model = "claude-opus-5-6"
+	require.NoError(t, validateClaude55Request([]byte(`{"thinking":{"type":"disabled","budget_tokens":2048}}`), model))
+	require.ErrorContains(t, validateClaude55Request([]byte(`{"thinking":{"type":"adaptive","budget_tokens":2048}}`), model), "thinking.budget_tokens")
+	require.ErrorContains(t, validateClaude55Request([]byte(`{"thinking":{"type":"disabled"},"temperature":0.2}`), model), "temperature")
+	require.ErrorContains(t, validateClaude55Request([]byte(`{"tool_choice":{"type":"any"}}`), model), "forced tool_choice")
+}
+
+// Opus 5.6 rejects the legacy computer tool exactly like Opus 5.5.
+func TestSanitizeClaudeOpus56DirectRequest_LegacyComputerTool(t *testing.T) {
+	const model = "claude-opus-5-6"
+	got := sanitizeClaudeOpus55DirectRequestBody(
+		[]byte(`{"model":"claude-opus-5-6","tools":[{"type":"computer_20251124","name":"computer","display_width_px":1024,"display_height_px":768}]}`), model)
+	require.Equal(t, "computer_toolset_20260801", gjson.GetBytes(got, "tools.0.type").String())
+	require.False(t, gjson.GetBytes(got, "tools.0.display_width_px").Exists())
+	require.Equal(t, "context-1m-2025-08-07",
+		sanitizeClaudeOpus55DirectBetaHeader("computer-use-2025-11-24,context-1m-2025-08-07", model))
 }

@@ -2111,3 +2111,59 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_StreamingReadErrorKeepsTermin
 	require.NoError(t, err)
 	require.Equal(t, body+"\n", rec.Body.String())
 }
+
+func TestClaude56BedrockCCCompatAndValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(56)
+	channels := &ChannelService{}
+	channels.cache.Store(&channelCache{
+		loadedAt: time.Now(),
+		channelByGroupID: map[int64]*Channel{
+			groupID: {Status: StatusActive, FeaturesConfig: map[string]any{featureKeyBedrockCCCompat: true}},
+		},
+	})
+	svc := &GatewayService{channelService: channels}
+	account := &Account{
+		Platform: PlatformAnthropic,
+		Type:     AccountTypeBedrock,
+		Credentials: map[string]any{
+			"aws_region": "eu-west-1",
+		},
+	}
+	for reqModel, wantBedrock := range map[string]string{
+		"claude-opus-5-6":   "global.anthropic.claude-opus-5-6",
+		"claude-sonnet-5-6": "global.anthropic.claude-sonnet-5-6",
+	} {
+		for _, tc := range []struct {
+			name     string
+			thinking string
+		}{
+			{name: "enabled with budget", thinking: `{"type":"enabled","budget_tokens":2048}`},
+			{name: "enabled without budget", thinking: `{"type":"enabled"}`},
+			{name: "adaptive with budget", thinking: `{"type":"adaptive","budget_tokens":1024}`},
+			// Fork: disabled is degraded to adaptive instead of being rejected.
+			{name: "disabled is degraded", thinking: `{"type":"disabled"}`},
+			{name: "disabled with budget is degraded", thinking: `{"type":"disabled","budget_tokens":2048}`},
+		} {
+			t.Run(reqModel+"/"+tc.name, func(t *testing.T) {
+				body := []byte(`{"model":"` + reqModel + `","max_tokens":1024,"messages":[{"role":"user","content":"hello"}],"thinking":` + tc.thinking + `,"output_config":{"effort":"xhigh"}}`)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+				converted := svc.ApplyBedrockCCCompat(c, body, reqModel, account, &groupID)
+				mapped, ok := ResolveBedrockModelID(account, reqModel)
+				require.True(t, ok)
+				require.Equal(t, wantBedrock, mapped)
+
+				require.NoError(t, validateClaude55Request(converted, mapped))
+				require.Equal(t, "adaptive", gjson.GetBytes(converted, "thinking.type").String())
+				require.False(t, gjson.GetBytes(converted, "thinking.budget_tokens").Exists())
+
+				prepared, err := PrepareBedrockRequestBodyWithTokens(converted, mapped, nil, false)
+				require.NoError(t, err)
+				require.Equal(t, "xhigh", gjson.GetBytes(prepared, "output_config.effort").String())
+			})
+		}
+	}
+}

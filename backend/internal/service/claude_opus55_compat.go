@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -15,7 +16,13 @@ func isClaudeOpus55Model(modelID string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(modelID)), "claude-opus-5-5")
 }
 
-// Opus 5.5 requires always-on adaptive thinking and only accepts auto/none
+// needsClaudeOpus55Compat covers Opus 5.5 and Opus 5.6: both keep thinking always
+// on, reject forced tool_choice and reject computer_20251124 on the Claude API.
+func needsClaudeOpus55Compat(modelID string) bool {
+	return isClaudeOpus55Model(modelID) || claude.Claude56ModelID(modelID) == "claude-opus-5-6"
+}
+
+// Opus 5.5 and 5.6 require always-on adaptive thinking and only accept auto/none
 // tool choice. Normalize legacy client fields before provider-specific conversion.
 func sanitizeClaudeOpus55RequestBody(body []byte, modelID string) []byte {
 	if len(body) == 0 {
@@ -27,7 +34,7 @@ func sanitizeClaudeOpus55RequestBody(body []byte, modelID string) []byte {
 	// 5.5-family thinking degradation also covers sonnet/haiku/fable, not just
 	// Opus 5.5, so it runs before the Opus-only branch below.
 	body = adaptThinkingToClaude55(body, modelID)
-	if !isClaudeOpus55Model(modelID) {
+	if !needsClaudeOpus55Compat(modelID) {
 		return body
 	}
 	if thinking := gjson.GetBytes(body, "thinking"); thinking.Exists() && thinking.IsObject() {
@@ -55,7 +62,7 @@ func sanitizeClaudeOpus55RequestBody(body []byte, modelID string) []byte {
 	return body
 }
 
-// Claude API and Vertex require the 2026 computer toolset for Opus 5.5.
+// Claude API and Vertex require the 2026 computer toolset for Opus 5.5 and 5.6.
 // Bedrock still requires computer_20251124, so Bedrock callers intentionally
 // use sanitizeClaudeOpus55RequestBody without this additional conversion.
 func sanitizeClaudeOpus55DirectRequestBody(body []byte, modelID string) []byte {
@@ -63,7 +70,7 @@ func sanitizeClaudeOpus55DirectRequestBody(body []byte, modelID string) []byte {
 		modelID = gjson.GetBytes(body, "model").String()
 	}
 	body = sanitizeClaudeOpus55RequestBody(body, modelID)
-	if !isClaudeOpus55Model(modelID) {
+	if !needsClaudeOpus55Compat(modelID) {
 		return body
 	}
 	tools := gjson.GetBytes(body, "tools")
@@ -88,14 +95,14 @@ func sanitizeClaudeOpus55DirectRequestBody(body []byte, modelID string) []byte {
 }
 
 func sanitizeClaudeOpus55DirectBetaHeader(header, modelID string) string {
-	if !isClaudeOpus55Model(modelID) {
+	if !needsClaudeOpus55Compat(modelID) {
 		return header
 	}
 	return stripBetaTokens(header, []string{claudeOpus55LegacyComputerBeta})
 }
 
 func sanitizeClaudeOpus55DirectRequestHeader(header http.Header, modelID string) {
-	if !isClaudeOpus55Model(modelID) {
+	if !needsClaudeOpus55Compat(modelID) {
 		return
 	}
 	beta := sanitizeClaudeOpus55DirectBetaHeader(getHeaderRaw(header, "anthropic-beta"), modelID)
