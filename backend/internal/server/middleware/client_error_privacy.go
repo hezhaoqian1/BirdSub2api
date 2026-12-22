@@ -59,7 +59,7 @@ func (w *clientErrorPrivacyWriter) decide() {
 		return
 	}
 	w.mode = clientErrorPrivacyPassthrough
-	if w.ResponseWriter.Written() || w.ResponseWriter.Status() < http.StatusBadRequest {
+	if w.ResponseWriter.Written() || w.Status() < http.StatusBadRequest {
 		return
 	}
 	header := w.Header()

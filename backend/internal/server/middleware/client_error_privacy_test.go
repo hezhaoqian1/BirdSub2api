@@ -28,7 +28,7 @@ type teeWriter struct {
 }
 
 func (w *teeWriter) Write(b []byte) (int, error) {
-	w.sink.Write(b)
+	_, _ = w.sink.Write(b)
 	return w.ResponseWriter.Write(b)
 }
 

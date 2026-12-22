@@ -86,11 +86,9 @@ func rewriteJSONStringLiteral(literal []byte) ([]byte, bool) {
 	if err := json.Unmarshal(literal, &value); err != nil {
 		return nil, false
 	}
-	cleaned := value
+	cleaned := Text(value)
 	if IsRelayErrorType(value) {
 		cleaned = "upstream_error"
-	} else {
-		cleaned = Text(value)
 	}
 	if cleaned == value {
 		return nil, false

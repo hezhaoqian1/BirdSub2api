@@ -58,14 +58,14 @@ func TestResponsesChatFallback_OllamaDeepSeek_ClampMaxOutputTokens(t *testing.T)
 		upstreamJSON := `{"id":"chatcmpl_ollama","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 		_, upstream := runOllamaResponsesChatFallback(t, account, body, upstreamJSON, false)
 		require.Equal(t, "deepseek-v4-flash", gjson.GetBytes(upstream.lastBody, "model").String())
-		require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Int())
+		require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
 	})
 
 	t.Run("1000 stays 1000", func(t *testing.T) {
 		body := []byte(`{"model":"deepseek-v4-flash","input":"hello","max_output_tokens":1000,"stream":false}`)
 		upstreamJSON := `{"id":"chatcmpl_ollama","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 		_, upstream := runOllamaResponsesChatFallback(t, account, body, upstreamJSON, false)
-		require.Equal(t, int64(1000), gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Int())
+		require.Equal(t, int64(1000), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
 	})
 }
 
@@ -131,8 +131,10 @@ func TestResponsesChatFallback_OfficialDeepSeek_Untouched(t *testing.T) {
 	// 输出不出现 reasoning item（与不挂钩子的原始路径行为一致）。
 	upstreamJSON := `{"id":"chatcmpl_official","object":"chat.completion","model":"deepseek-v4-flash","choices":[{"index":0,"message":{"role":"assistant","thinking":"abc","content":"final answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 	rec, upstream := runOllamaResponsesChatFallback(t, official, body, upstreamJSON, false)
-	// 请求侧不被 clamp：max_completion_tokens 保持 256000。
-	require.Equal(t, int64(256000), gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Int())
+	// 请求侧不被 clamp：数值保持 256000。Fork：DeepSeek 平台账号的 CC 请求体统一把
+	// max_completion_tokens 改名为 max_tokens（见 normalizeDeepSeekChatMaxTokens）。
+	require.False(t, gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Exists())
+	require.Equal(t, int64(256000), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
 	// 响应侧不归一化：输出只有 message item，没有 reasoning item。
 	require.NotContains(t, rec.Body.String(), `"type":"reasoning"`)
 	require.Equal(t, "final answer", gjson.Get(rec.Body.String(), "output.0.content.0.text").String())
@@ -146,7 +148,7 @@ func TestResponsesChatFallback_OllamaGLM_ClampsMaxTokens(t *testing.T) {
 	body := []byte(`{"model":"glm-5.3-flash","input":"hello","max_output_tokens":256000,"stream":false}`)
 	upstreamJSON := `{"id":"chatcmpl_ollama","object":"chat.completion","model":"glm-5.3-flash","choices":[{"index":0,"message":{"role":"assistant","thinking":"abc","content":"final answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}`
 	rec, upstream := runOllamaResponsesChatFallback(t, account, body, upstreamJSON, false)
-	require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Int())
+	require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
 	require.NotContains(t, rec.Body.String(), `"type":"reasoning"`)
 	require.Equal(t, "final answer", gjson.Get(rec.Body.String(), "output.0.content.0.text").String())
 }
