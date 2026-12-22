@@ -282,7 +282,8 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				}
 				message := cls.Message
 				if !cls.ModelNotFound {
-					message = "No available accounts: " + err.Error()
+					logNoAvailableAccounts(c, err)
+					message = noAvailableAccountsClientMessage
 				}
 				h.responsesErrorResponse(c, cls.Status, cls.ErrType, message)
 				return

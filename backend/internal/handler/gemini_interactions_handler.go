@@ -185,7 +185,8 @@ func (h *GatewayHandler) GeminiV1BetaInteractions(c *gin.Context) {
 				}
 				message := cls.Message
 				if !cls.ModelNotFound {
-					message = "No available Gemini accounts: " + err.Error()
+					logNoAvailableAccounts(c, err)
+					message = noAvailableAccountsClientMessage
 				}
 				googleError(c, cls.Status, message)
 				return
