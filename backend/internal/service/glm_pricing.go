@@ -6,6 +6,11 @@ import "strings"
 // Dotted versions must win over bare "glm-5", and flashx/flash/prime over "glm-5.3".
 func glmPricingModel(model string) string {
 	modelLower := strings.ToLower(strings.TrimSpace(model))
+	// 视觉型号单独定价，精确匹配，须先于 glm-4.6 / glm-4.5 的子串判定。
+	switch id := lastOpenAIModelSegment(modelLower); id {
+	case "glm-4.6v", "glm-4.6v-flashx", "glm-4.6v-flash", "glm-4.5v":
+		return id
+	}
 	switch {
 	case strings.Contains(modelLower, "glm-5.4"):
 		return "glm-5.4"
@@ -56,6 +61,7 @@ var glmCNYCardModels = []string{
 	"glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash", "glm-5.3-prime", "glm-5.2",
 	"glm-5.1", "glm-5-turbo", "glm-5", "glm-4.7", "glm-4.7-flashx", "glm-4.7-flash",
 	"glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash",
+	"glm-4.6v", "glm-4.6v-flashx", "glm-4.6v-flash", "glm-4.5v",
 }
 
 // glmLongContextThreshold is the official "输入 ≥32K" boundary of the tiered GLM cards.
@@ -77,7 +83,7 @@ func glmTieredPricing(input, output, cacheRead, longInput, longOutput float64) *
 
 // glmDefaultPricing uses CNY list-price numbers as USD-denominated site credits.
 // ¥1 buys $1 credit; these are not converted z.ai international USD prices.
-// Source (2026-10-29; glm-5.4 checked 2026-12-22): https://docs.bigmodel.cn/cn/guide/start/pricing
+// Source (2026-10-29; glm-5.4 and vision models checked 2026-12-22): https://docs.bigmodel.cn/cn/guide/start/pricing
 // glm-5.3-prime: https://help.aliyun.com/zh/model-studio/model-pricing (华北2).
 func glmDefaultPricing(model string) *ModelPricing {
 	switch glmPricingModel(model) {
@@ -107,8 +113,15 @@ func glmDefaultPricing(model string) *ModelPricing {
 		return glmTieredPricing(0.8, 6, 0.16, 1.2, 8)
 	case "glm-4.7-flashx":
 		return &ModelPricing{InputPricePerToken: 0.5e-6, OutputPricePerToken: 3e-6, CacheReadPricePerToken: 0.1e-6}
+	// 视觉型号同样以输入 32K 分档。FlashX 官方 ≥32K 缓存命中价仍为 ¥0.03，此处按倍率计为 ¥0.06。
+	case "glm-4.6v":
+		return glmTieredPricing(1, 3, 0.2, 2, 6)
+	case "glm-4.6v-flashx":
+		return glmTieredPricing(0.15, 1.5, 0.03, 0.3, 3)
+	case "glm-4.5v":
+		return glmTieredPricing(2, 6, 0.4, 4, 12)
 	// 官方免费；保留零价条目，避免未知 alias 误计费。
-	case "glm-4.7-flash", "glm-4.5-flash":
+	case "glm-4.7-flash", "glm-4.5-flash", "glm-4.6v-flash":
 		return &ModelPricing{}
 	}
 	return nil

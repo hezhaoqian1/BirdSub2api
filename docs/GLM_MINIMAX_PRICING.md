@@ -9,15 +9,16 @@
 
 价格核对于 2026-10-29，来源：[智谱开放文档 API 定价](https://docs.bigmodel.cn/cn/guide/start/pricing)；
 glm-5.3-prime 来自[阿里云百炼模型价格](https://help.aliyun.com/zh/model-studio/model-pricing)（华北2）。
+glm-5.4 和视觉型号（glm-4.6v 系列、glm-4.5v）核对于 2026-12-22。
 
 | 模型 | 输入 / 百万 tokens | 输出 / 百万 tokens | 缓存命中 / 百万 tokens |
 | --- | ---: | ---: | ---: |
-| glm-5.3、glm-5.2 | $8 | $28 | $2 |
+| glm-5.4、glm-5.3、glm-5.2 | $8 | $28 | $2 |
 | glm-5.3-prime | $16 | $56 | $4 |
 | glm-5.3-flashx（含 -legal） | $2 | $7 | $0.57 |
 | glm-5.3-flash | $0.8 | $2.8 | $0.23 |
 | glm-4.7-flashx | $0.5 | $3 | $0.1 |
-| glm-4.7-flash、glm-4.5-flash | 免费 | 免费 | 免费 |
+| glm-4.7-flash、glm-4.5-flash、glm-4.6v-flash | 免费 | 免费 | 免费 |
 
 以下型号按输入长度分档，输入（含缓存命中）达到 32,000 tokens 后整次请求按长上下文价计费：
 
@@ -28,11 +29,15 @@ glm-5.3-prime 来自[阿里云百炼模型价格](https://help.aliyun.com/zh/mod
 | glm-5 | $4 / $18 / $1 | $6 / $22 |
 | glm-4.7、glm-4.6、glm-4.5 | $3 / $14 / $0.6 | $4 / $16 |
 | glm-4.5-air | $0.8 / $6 / $0.16 | $1.2 / $8 |
+| glm-4.6v | $1 / $3 / $0.2 | $2 / $6 |
+| glm-4.6v-flashx | $0.15 / $1.5 / $0.03 | $0.3 / $3 |
+| glm-4.5v | $2 / $6 / $0.4 | $4 / $12 |
 
 说明：
 
 - 长上下文档的缓存命中价按输入倍率推算。glm-5.1（推算 $1.73，官方 $2）和 glm-5-turbo
-  （推算 $1.68，官方 $1.8）略低于官方，其余与官方一致。
+  （推算 $1.68，官方 $1.8）略低于官方，glm-4.6v-flashx（推算 $0.06，官方 $0.03）略高于官方，
+  其余与官方一致。
 - glm-4.7 和 glm-4.5-air 的 <32K 档官方还按输出长度细分（输出 <200 tokens 更便宜），
   这里取输出 ≥200 tokens 的常见档。
 - glm-4.6、glm-4.5 已不在官方价目页。它们在国际站与 glm-4.7 同价，官方建议迁移到
@@ -44,12 +49,13 @@ glm-5.3-prime 来自[阿里云百炼模型价格](https://help.aliyun.com/zh/mod
 ## MiniMax
 
 价格核对于 2026-10-29，来源：[MiniMax 按量计费](https://platform.minimax.cn/docs/guides/pricing-paygo)。
-M4 于 2026-12-07 按[定价概览](https://platform.minimaxi.com/docs/guides/pricing)补齐。
+M4 于 2026-12-07、M4-Highspeed 于 2026-12-22 按[定价概览](https://platform.minimaxi.com/docs/guides/pricing)补齐。
 M2.x 已不在该页面，按官方人民币价目的[文档镜像](https://github.com/hkai-ai/LLM_OFFICIAL_DOCUMENTATION/blob/main/minimax/pricing.md)计。
 
 | 模型 | 输入 / 百万 tokens | 输出 / 百万 tokens | 缓存读取 / 百万 tokens | 缓存写入 / 百万 tokens |
 | --- | ---: | ---: | ---: | ---: |
 | minimax-m4 | $5 | $20 | $0.3 | — |
+| minimax-m4-highspeed | $10 | $40 | $0.6 | — |
 | minimax-m3.1-flash | $1 | $4 | $0.1 | — |
 | minimax-m3（输入 ≤512K） | $2.1 | $8.4 | $0.42 | — |
 | minimax-m2.7 | $2.1 | $8.4 | $0.42 | $2.625 |
