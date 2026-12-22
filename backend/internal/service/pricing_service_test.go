@@ -1625,10 +1625,10 @@ func TestBillingService_AntigravityClaude55TierFallbacksUseBaseRates(t *testing.
 	}
 }
 
-// Fork: Coding Plan aliases bill at the same CNY list card as kimi-k3.1-pro
+// Fork: Coding Plan aliases bill at the same CNY list card as their kimi-* API IDs
 // (¥1 buys $1 credit), not upstream's bundled USD reference rates.
-// Source: https://platform.kimi.com/docs/pricing/chat (K3.1 Pro 2026-10-28).
-func TestKimiK31BundledPricing(t *testing.T) {
+// Source: https://platform.kimi.com/docs/pricing/chat (K3.1 Pro 2026-10-28; K3.2 Flash 2026-12-22).
+func TestKimiK3BundledPricing(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Pricing.FallbackFile = filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json")
 	svc := &PricingService{cfg: cfg}
@@ -1637,19 +1637,22 @@ func TestKimiK31BundledPricing(t *testing.T) {
 	svc.pricingData = data
 	billing := NewBillingService(cfg, svc)
 	for _, tt := range []struct {
-		model                  string
-		input, output, write1h float64
+		model                             string
+		input, output, cacheRead, write1h float64
 	}{
-		{"k3.1-pro", 13e-6, 68e-6, 26e-6},
-		{"k3.1-pro-highspeed", 26e-6, 136e-6, 52e-6},
-		{"kimi/K3.1-PRO", 13e-6, 68e-6, 26e-6},
+		{"k3.1-pro", 13e-6, 68e-6, 1.3e-6, 26e-6},
+		{"k3.1-pro-highspeed", 26e-6, 136e-6, 1.3e-6, 52e-6},
+		{"kimi/K3.1-PRO", 13e-6, 68e-6, 1.3e-6, 26e-6},
+		{"k3.2-flash", 2e-6, 8e-6, 0.04e-6, 4e-6},
+		{"kimi/K3.2-FLASH", 2e-6, 8e-6, 0.04e-6, 4e-6},
+		{"kimi-k3.2-flash", 2e-6, 8e-6, 0.04e-6, 4e-6},
 	} {
 		t.Run(tt.model, func(t *testing.T) {
 			pricing, err := billing.GetModelPricing(tt.model)
 			require.NoError(t, err)
 			require.InDelta(t, tt.input, pricing.InputPricePerToken, 1e-12)
 			require.InDelta(t, tt.output, pricing.OutputPricePerToken, 1e-12)
-			require.InDelta(t, 1.3e-6, pricing.CacheReadPricePerToken, 1e-12)
+			require.InDelta(t, tt.cacheRead, pricing.CacheReadPricePerToken, 1e-12)
 			require.InDelta(t, tt.input, pricing.CacheCreation5mPrice, 1e-12)
 			require.InDelta(t, tt.write1h, pricing.CacheCreation1hPrice, 1e-12)
 			require.True(t, pricing.SupportsCacheBreakdown)
@@ -1658,7 +1661,7 @@ func TestKimiK31BundledPricing(t *testing.T) {
 				CacheCreationTokens: 500, CacheCreation5mTokens: 200, CacheCreation1hTokens: 300,
 			}, 1)
 			require.NoError(t, err)
-			require.InDelta(t, 1200*tt.input+100*tt.output+400*1.3e-6+300*tt.write1h, cost.TotalCost, 1e-12)
+			require.InDelta(t, 1200*tt.input+100*tt.output+400*tt.cacheRead+300*tt.write1h, cost.TotalCost, 1e-12)
 			customInput := 7e-6
 			custom, err := billing.GetModelPricingWithChannel(tt.model, &ChannelModelPricing{InputPrice: &customInput})
 			require.NoError(t, err)
@@ -1669,11 +1672,11 @@ func TestKimiK31BundledPricing(t *testing.T) {
 	}
 }
 
-func TestKimiK31RemotePricingOverridesBundledDefaults(t *testing.T) {
+func TestKimiK3RemotePricingOverridesBundledDefaults(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Pricing.FallbackFile = filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json")
 	svc := &PricingService{cfg: cfg}
-	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed"} {
+	for _, model := range []string{"k3.1-pro", "k3.1-pro-highspeed", "k3.2-flash", "kimi-k3.2-flash"} {
 		t.Run(model, func(t *testing.T) {
 			remote, err := json.Marshal(map[string]any{model: map[string]any{
 				"input_cost_per_token": 9e-6, "output_cost_per_token": 19e-6,

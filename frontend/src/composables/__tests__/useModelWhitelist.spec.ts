@@ -28,6 +28,8 @@ describe('useModelWhitelist', () => {
         'kimi-k2.7-code', 'kimi-k2.7-code-highspeed', 'kimi-k2.6', 'kimi-for-coding-highspeed'
       ]))
       expect(models).not.toContain('k3.1')
+      expect(models).toContain('k3.2-flash')
+      expect(models).toContain('kimi-k3.2-flash')
     }
   })
 

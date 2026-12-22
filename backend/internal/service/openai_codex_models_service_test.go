@@ -4164,8 +4164,10 @@ func TestGPT61SolAPIKeyCatalogContextWindow(t *testing.T) {
 	}
 }
 
-func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
-	models := []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi/K3.1-PRO", "k3", "k3.1", "k3.1-pro-preview", "custom-alias"}
+func TestBuildCodexModelsManifestKimiK3Reasoning(t *testing.T) {
+	models := []string{"k3.1-pro", "k3.1-pro-highspeed", "kimi/K3.1-PRO", "k3.2-flash", "kimi/K3.2-FLASH", "kimi-k3.2-flash",
+		"k3", "k3.1", "k3.1-pro-preview", "k3.2-flash-preview", "custom-alias"}
+	const thinkingOnly = 6
 	body, err := BuildCodexModelsManifest(models)
 	require.NoError(t, err)
 	var manifest struct {
@@ -4176,7 +4178,7 @@ func TestBuildCodexModelsManifestKimiK31Reasoning(t *testing.T) {
 	for i, model := range manifest.Models {
 		require.Equal(t, models[i], model.Slug)
 		require.NotNil(t, model.DefaultReasoningLevel)
-		if i < 3 {
+		if i < thinkingOnly {
 			require.Equal(t, "high", *model.DefaultReasoningLevel)
 			require.Equal(t, []string{"low", "high", "max"}, effortsFromConfiguredCodexLevels(model.SupportedReasoningLevels))
 		} else {

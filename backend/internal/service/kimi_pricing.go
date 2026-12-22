@@ -26,6 +26,10 @@ func kimiPricingModel(model string) string {
 	if kimiModelIDMatches(modelLower, "kimi-k3.1-pro", "kimi-k3-1-pro", "k3.1-pro", "k3-1-pro") {
 		return "kimi-k3.1-pro"
 	}
+	// K3.2 Flash 同样只认精确 ID；裸 k3.2-flash 是 Kimi Coding Plan 的 ID。
+	if kimiModelIDMatches(modelLower, "kimi-k3.2-flash", "kimi-k3-2-flash", "k3.2-flash", "k3-2-flash") {
+		return "kimi-k3.2-flash"
+	}
 	if strings.Contains(modelLower, "kimi-k2.7-code-highspeed") {
 		return "kimi-k2.7-code-highspeed"
 	}
@@ -60,7 +64,7 @@ func kimiModelIDMatches(modelLower string, ids ...string) bool {
 
 // kimiDefaultPricing uses CNY list-price numbers as USD-denominated site credits.
 // ¥1 buys $1 credit; these are not converted international USD prices.
-// Source: https://platform.kimi.com/docs/pricing/chat (2026-10-15; K3.1 Pro 2026-10-28).
+// Source: https://platform.kimi.com/docs/pricing/chat (2026-10-15; K3.1 Pro 2026-10-28; K3.2 Flash 2026-12-22).
 func kimiDefaultPricing(model string) *ModelPricing {
 	switch kimiPricingModel(model) {
 	case "kimi-k3":
@@ -92,6 +96,16 @@ func kimiDefaultPricing(model string) *ModelPricing {
 			CacheCreationPricePerToken: 26e-6,
 			CacheCreation5mPrice:       26e-6,
 			CacheCreation1hPrice:       52e-6,
+			SupportsCacheBreakdown:     true,
+		}
+	case "kimi-k3.2-flash":
+		return &ModelPricing{
+			InputPricePerToken:         2e-6,
+			OutputPricePerToken:        8e-6,
+			CacheReadPricePerToken:     0.04e-6,
+			CacheCreationPricePerToken: 2e-6,
+			CacheCreation5mPrice:       2e-6,
+			CacheCreation1hPrice:       4e-6,
 			SupportsCacheBreakdown:     true,
 		}
 	case "kimi-k2.7-code":

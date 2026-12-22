@@ -250,6 +250,7 @@ const yiModels = [
 const moonshotModels = [
   'kimi-k3.1-pro', 'kimi-k3.1-pro-highspeed', 'kimi-k3',
   'k3.1-pro', 'k3.1-pro-highspeed',
+  'k3.2-flash', 'kimi-k3.2-flash',
   'moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k',
   'kimi-latest',
   'kimi-for-coding', 'kimi-for-coding-highspeed',

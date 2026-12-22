@@ -31,6 +31,10 @@ func TestKimiCreditPricingOverridesRemoteUSD(t *testing.T) {
 			{"kimi-k3-1-pro", 13, 68, 1.3},
 			{"kimi-k3.1-pro-highspeed", 26, 136, 1.3},
 			{"kimi-k3-1-pro-highspeed", 26, 136, 1.3},
+			{"kimi-k3.2-flash", 2, 8, 0.04},
+			{"moonshot/Kimi-K3.2-Flash", 2, 8, 0.04},
+			{"kimi-k3-2-flash", 2, 8, 0.04},
+			{"k3.2-flash", 2, 8, 0.04},
 			{"kimi-k2.7-code", 6.5, 27, 1.3},
 			{"kimi-k2.7-code-highspeed", 13, 54, 2.6},
 			{"kimi-k2.6", 6.5, 27, 1.1},
@@ -73,6 +77,7 @@ func TestKimiK3CacheWriteTTL(t *testing.T) {
 		{"kimi-k3", 20, 40},
 		{"kimi-k3.1-pro", 13, 26},
 		{"kimi-k3.1-pro-highspeed", 26, 52},
+		{"kimi-k3.2-flash", 2, 4},
 	} {
 		for _, tokens := range []UsageTokens{
 			{CacheCreationTokens: 1_000_000},
@@ -91,9 +96,10 @@ func TestKimiK3CacheWriteTTL(t *testing.T) {
 	}
 }
 
-func TestKimiK31ProUnknownVariantsHaveNoPricing(t *testing.T) {
-	// Claude Code context syntax and unreleased names must not borrow the K3.1 Pro card.
-	for _, model := range []string{"kimi-k3.1-pro[1m]", "kimi-k3.1-pro-max", "kimi-k3.1"} {
+func TestKimiK3SeriesUnknownVariantsHaveNoPricing(t *testing.T) {
+	// Claude Code context syntax and unreleased names must not borrow a K3.1 Pro or K3.2 Flash card.
+	for _, model := range []string{"kimi-k3.1-pro[1m]", "kimi-k3.1-pro-max", "kimi-k3.1",
+		"kimi-k3.2-flash[1m]", "kimi-k3.2-flash-highspeed", "kimi-k3.2", "kimi-k3.2-pro"} {
 		require.Empty(t, kimiPricingModel(model), model)
 	}
 }
