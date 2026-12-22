@@ -135,6 +135,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	chatBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, chatBody)
 	chatBody = clampOllamaCloudUpstreamMaxTokens(account, chatBody)
 	chatBody = clampModelMaxOutputTokens(chatBody, chatOutputLimitKeys, upstreamModel, billingModel, originalModel)
+	chatBody = normalizeDeepSeekChatMaxTokens(account, chatBody)
 	// Responses configuration_update items do not survive the Chat conversion.
 	// Read the serialized effort, retaining the original thinking hint for providers that use it.
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)

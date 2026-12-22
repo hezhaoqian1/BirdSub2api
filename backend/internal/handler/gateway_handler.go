@@ -386,7 +386,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Error(err),
 					)
 					if !cls.ModelNotFound {
-						cls.Message = "No available accounts: " + err.Error()
+						cls.Message = noAvailableAccountsClientMessage
 					}
 					cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
@@ -779,7 +779,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Error(err),
 					)
 					if !cls.ModelNotFound {
-						cls.Message = "No available accounts: " + err.Error()
+						cls.Message = noAvailableAccountsClientMessage
 					}
 					cls = customizeCompositeNoAccountResponse(c, schedAPIKey, err, cls)
 					h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
@@ -2866,6 +2866,10 @@ func billingErrorDetails(err error) (status int, code, message string, retryAfte
 			msg = "Billing service temporarily unavailable. Please retry later."
 		}
 		return http.StatusServiceUnavailable, "billing_service_error", msg, 0
+	}
+	if errors.Is(err, service.ErrUnpricedModelRejected) {
+		// 模型能服务但没有价格：对客户表现为模型暂未开放，不是余额问题。
+		return http.StatusServiceUnavailable, "api_error", pkgerrors.Message(err), 0
 	}
 	if errors.Is(err, service.ErrAPIKeyRateLimit5hExceeded) {
 		msg := pkgerrors.Message(err)

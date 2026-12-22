@@ -46,6 +46,10 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		// budget and 8192 cut answers off. Every other model keeps 8192.
 		out.MaxTokens = claude.DefaultMaxTokens(req.Model)
 		if out.MaxTokens == 0 {
+			// Kimi / MiniMax reached over an Anthropic-protocol upstream.
+			out.MaxTokens = cnDefaultMaxTokens(req.Model)
+		}
+		if out.MaxTokens == 0 {
 			out.MaxTokens = 8192
 		}
 	}

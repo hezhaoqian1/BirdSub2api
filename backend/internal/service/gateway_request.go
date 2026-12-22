@@ -1200,6 +1200,13 @@ func removeThinkingDependentContextStrategies(body []byte) []byte {
 // claude package 的该常量含义。
 const anthropicBetaContextManagementToken = "context-management-2025-06-27"
 
+// anthropicBetaCompactToken 是 context_management 的第二种授权 beta。
+// 压缩触发器 context_management.edits[].type = compact_20260112 由官方 beta
+// `compact-2026-01-12` 授权；客户端只带这个 token 时上游同样接受 context_management。
+// 若只认 context-management beta，字段会被剥掉：上游收不到触发器，压缩永不触发，
+// stop_reason 从 "compaction" 退化成 "end_turn"。
+const anthropicBetaCompactToken = "compact-2026-01-12"
+
 // sanitizeAnthropicBodyForBetaTokens 是对 Anthropic 直连路径上 body↔beta header
 // **能力维度**对称约束的统一实现，与 Bedrock 路径的
 // `sanitizeBedrockFieldsForBetaTokens` 对称。
@@ -1258,9 +1265,10 @@ func sanitizeAnthropicBodyForBetaTokens(body []byte, anthropicBetaHeader string)
 
 	changed := false
 
-	// context_management：需要 context-management beta。
+	// context_management：需要 context-management 或 compact beta（任一即可）。
 	if b, deleted := stripAnthropicBodyFieldUnlessBeta(
-		body, "context_management", anthropicBetaHeader, anthropicBetaContextManagementToken,
+		body, "context_management", anthropicBetaHeader,
+		anthropicBetaContextManagementToken, anthropicBetaCompactToken,
 	); deleted {
 		body, changed = b, true
 	}

@@ -146,10 +146,13 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		page *pagination.PaginationResult
 		err  error
 	)
-	if shouldUseFastUsageLogTotal(filters) {
-		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
-	} else {
+	switch {
+	case filters.ExactTotal:
 		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params)
+	case shouldUseFastUsageLogTotal(filters):
+		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
+	default:
+		logs, page, err = r.listUsageLogsWithBoundedPagination(ctx, whereClause, args, params)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -172,7 +175,7 @@ func shouldUseFastUsageLogTotal(filters UsageLogFilters) bool {
 	if filters.ExactTotal {
 		return false
 	}
-	// 强选择过滤下记录集通常较小，保留精确总数。
+	// 强选择过滤下记录集通常较小：走有界计数（小结果集给精确总数）。
 	return filters.UserID == 0 && filters.APIKeyID == 0 && filters.AccountID == 0
 }
 
@@ -182,7 +185,10 @@ func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, wh
 	if err := scanSingleRow(ctx, r.sql, countQuery, args, &total); err != nil {
 		return nil, nil, err
 	}
+	return r.listUsageLogsPage(ctx, whereClause, args, params, total)
+}
 
+func (r *usageLogRepository) listUsageLogsPage(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams, total int64) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	limitPos := len(args) + 1
 	offsetPos := len(args) + 2
 	listArgs := append(append([]any{}, args...), params.Limit(), params.Offset())
@@ -192,6 +198,39 @@ func (r *usageLogRepository) listUsageLogsWithPagination(ctx context.Context, wh
 		return nil, nil, err
 	}
 	return logs, paginationResultFromTotal(total, params), nil
+}
+
+// usageLogBoundedCountLimit caps how many matching rows the list endpoint is
+// willing to count. Heavy users and accounts have millions of rows per month;
+// an exact COUNT(*) over them takes 10s+ (minutes when the filter cannot use an
+// index), while counting at most this many rows stays in the millisecond range.
+const usageLogBoundedCountLimit = 10000
+
+// listUsageLogsWithBoundedPagination returns an exact total while the result
+// set is small (<= usageLogBoundedCountLimit) and falls back to "has more"
+// pagination beyond that. Callers that really need the exact figure (exports)
+// must set ExactTotal.
+func (r *usageLogRepository) listUsageLogsWithBoundedPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM usage_logs %s LIMIT %d) AS bounded", whereClause, usageLogBoundedCountLimit+1)
+	var bounded int64
+	if err := scanSingleRow(ctx, r.sql, countQuery, args, &bounded); err != nil {
+		return nil, nil, err
+	}
+	if bounded <= usageLogBoundedCountLimit {
+		return r.listUsageLogsPage(ctx, whereClause, args, params, bounded)
+	}
+
+	logs, page, err := r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
+	if err != nil {
+		return nil, nil, err
+	}
+	// 结果集超过上限：至少报告“上限+1”（标记为下限），让分页器保留已知存在的页码，
+	// 翻到更深处时再由“还有下一页”逐步放大。
+	if page.Total < bounded {
+		page = paginationResultFromTotal(bounded, params)
+		page.TotalIsLowerBound = true
+	}
+	return logs, page, nil
 }
 
 func (r *usageLogRepository) listUsageLogsWithFastPagination(ctx context.Context, whereClause string, args []any, params pagination.PaginationParams) ([]service.UsageLog, *pagination.PaginationResult, error) {

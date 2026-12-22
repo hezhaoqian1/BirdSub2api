@@ -1104,6 +1104,10 @@ type GatewayConfig struct {
 	// 两段式：先限制等待响应头，再限制首个语义 SSE 数据行；触发时尚未写出任何
 	// 客户端字节，可透明换号重试。
 	OpenAIChatFirstOutputTimeoutSeconds int `mapstructure:"openai_chat_first_output_timeout_seconds"`
+	// ClientErrorPrivacyDisabled: 关闭"错误响应出口脱敏"。默认开启脱敏：网关路由的
+	// 非流式错误响应在写回客户端前会去掉上游网址、IP、请求号后缀、联系方式，
+	// 并把欠费/额度类的上游账号侧原文替换成通用文案；运维日志仍记录原文。
+	ClientErrorPrivacyDisabled bool `mapstructure:"client_error_privacy_disabled"`
 	// 请求体最大字节数，用于网关请求体大小限制
 	MaxBodySize int64 `mapstructure:"max_body_size"`
 	// RequestBodyMemoryBudgetBytes bounds buffered ingress allocations per instance; 0 disables it.
@@ -2618,6 +2622,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_chat_first_output_timeout_seconds", 0)
+	viper.SetDefault("gateway.client_error_privacy_disabled", false)
 	viper.SetDefault("gateway.claude_disabled_thinking_exclude_account_ids", "")
 	viper.SetDefault("gateway.claude_disabled_thinking_first_text_timeout_seconds", 60)
 	viper.SetDefault("gateway.claude_disabled_thinking_stream_guard_disabled", false)

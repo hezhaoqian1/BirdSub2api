@@ -10,7 +10,9 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -38,6 +40,28 @@ type noAccountErrorClassification struct {
 	// Retry-After header is emitted in that case.
 	RetryAfterSeconds int
 }
+
+// noAvailableAccountsClientMessage 是"分组内暂时选不到账号"时返回给客户端的固定文案。
+//
+// 调度器的原始错误带着内部诊断（账号总数、各类过滤计数、利润控制、渠道定价限制等），
+// 只写服务端日志，不能拼进响应体。文案保留 "No available accounts" 字样，
+// 运维侧按该关键字归类/忽略这类错误的逻辑不受影响。
+const noAvailableAccountsClientMessage = "No available accounts for this model right now, please retry later / 当前该模型暂无可用线路，请稍后重试"
+
+// logNoAvailableAccounts 把调度器的原始诊断写进服务端日志（客户端只看到固定文案）。
+func logNoAvailableAccounts(c *gin.Context, err error) {
+	if c == nil || c.Request == nil || err == nil {
+		return
+	}
+	logger.FromContext(c.Request.Context()).Warn("gateway.no_available_accounts",
+		zap.String("path", c.FullPath()),
+		zap.Error(err),
+	)
+}
+
+// upstreamRequestFailedClientMessage 用于不能向客户端透出原始错误的上游失败
+// （原始错误可能带上游地址、拨号细节等）。
+const upstreamRequestFailedClientMessage = "Upstream request failed, please retry later / 上游请求失败，请稍后重试"
 
 func customizeCompositeNoAccountResponse(c *gin.Context, apiKey *service.APIKey, selectionErr error, classification noAccountErrorClassification) noAccountErrorClassification {
 	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != service.PlatformComposite || classification.Status != http.StatusServiceUnavailable {

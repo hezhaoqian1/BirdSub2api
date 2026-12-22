@@ -215,6 +215,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	upstreamBody = applyRawChatCompletionsReasoningCompatRequest(account, upstreamModel, upstreamBody)
 	upstreamBody = clampOllamaCloudUpstreamMaxTokens(account, upstreamBody)
 	upstreamBody = clampModelMaxOutputTokens(upstreamBody, chatOutputLimitKeys, upstreamModel, billingModel, originalModel)
+	upstreamBody = normalizeDeepSeekChatMaxTokens(account, upstreamBody)
 
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
 		zap.Int64("account_id", account.ID),
@@ -452,7 +453,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 					usage = *u
 				}
 				outputMeter.observeChatChunk(trimmedPayload)
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && !usageOnlyChunk && !isOpenAIChatPlaceholderStreamChunk(trimmedPayload) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 					// 首个语义输出已到达：解除首字期限，长生成不再受限。
@@ -675,6 +676,33 @@ func isOpenAIChatUsageOnlyStreamChunk(payload string) bool {
 	}
 	choices := gjson.Get(payload, "choices")
 	return choices.Exists() && choices.IsArray() && len(choices.Array()) == 0
+}
+
+// isOpenAIChatPlaceholderStreamChunk 识别 Chat Completions 流里"肯定不是模型输出"
+// 的前导块，这类块既不记首 token 也不解除首字超时：
+//   - choices 为空数组且不带 usage（Azure 风格的 prompt_filter_results 前导块）；
+//   - 上游把 Responses 风格的排队事件（response.created / queued / in_progress 等）
+//     或静音占位音频帧混进了 CC 流。
+//
+// 只带 role、content 为空的首块仍按原口径算首 token：官方上游的 role 块与首个
+// token 几乎同时到达，隐藏思考的上游则靠它告知"已开始处理"，把它排除会让首字
+// 超时误杀正常的长思考请求。无法解析的块同样保守地按输出处理。
+func isOpenAIChatPlaceholderStreamChunk(trimmedPayload string) bool {
+	if trimmedPayload == "" || trimmedPayload == "[DONE]" || !gjson.Valid(trimmedPayload) {
+		return false
+	}
+	root := gjson.Parse(trimmedPayload)
+	if !root.IsObject() {
+		return false
+	}
+	if choices := root.Get("choices"); choices.Exists() {
+		return choices.IsArray() && len(choices.Array()) == 0 && !root.Get("usage").Exists()
+	}
+	eventType := strings.TrimSpace(root.Get("type").String())
+	if eventType == "" {
+		return false
+	}
+	return openAIStreamEventIsMetadata(eventType) || openAIStreamEventIsSilentAudioPlaceholder(trimmedPayload, eventType)
 }
 
 // extractCCStreamUsage 从单个 CC 流式 chunk 的 payload 中提取 usage 字段。

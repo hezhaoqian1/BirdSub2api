@@ -1072,8 +1072,10 @@ func ProvidePaymentOrderExpiryService(paymentSvc *PaymentService, lockCache Lead
 
 // ProvideSecurityAlertService creates SecurityAlertService, registers it as the
 // audit-log observer and starts its observer/ticker goroutines.
-func ProvideSecurityAlertService(db *sql.DB, settingService *SettingService, lockCache LeaderLockCache, auditLogService *AuditLogService, upstreamBalanceService *UpstreamBalanceService) *SecurityAlertService {
+func ProvideSecurityAlertService(db *sql.DB, settingService *SettingService, lockCache LeaderLockCache, auditLogService *AuditLogService, upstreamBalanceService *UpstreamBalanceService, billingCacheService *BillingCacheService) *SecurityAlertService {
 	svc := NewSecurityAlertService(db, settingService, lockCache)
+	// Fork：无价模型（能服务但查不到价格）的拦截/放行事件推到企业微信。
+	billingCacheService.SetUnpricedModelNotifier(svc)
 	svc.SetUpstreamBalanceService(upstreamBalanceService)
 	svc.SetChannelFidelityProber(newChannelFidelityProber(upstreamBalanceService))
 	svc.SetGeminiFingerprintRecorder(newGeminiFingerprintRecorder(db))

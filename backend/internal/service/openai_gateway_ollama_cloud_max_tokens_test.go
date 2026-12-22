@@ -384,7 +384,9 @@ func TestForwardResponsesViaRawChatCompletions_DeepseekOllamaCloudClampsMaxToken
 	require.Error(t, err)
 	require.Equal(t, "https://ollama.com/v1/chat/completions", upstream.lastReq.URL.String())
 	require.Equal(t, "deepseek-v4-flash", gjson.GetBytes(upstream.lastBody, "model").String())
-	require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Int())
+	// Fork：clamp 之后 DeepSeek 平台账号再把 max_completion_tokens 改名为 max_tokens。
+	require.Equal(t, int64(65535), gjson.GetBytes(upstream.lastBody, "max_tokens").Int())
+	require.False(t, gjson.GetBytes(upstream.lastBody, "max_completion_tokens").Exists())
 }
 
 // TestForwardResponsesClampsOllamaCloudMaxOutputTokens 覆盖原生 /v1/responses 路径

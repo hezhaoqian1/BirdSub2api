@@ -566,6 +566,64 @@ describe('user UsageView', () => {
     }
   })
 
+  it('marks a capped list total as a lower bound and clears it on an exact page', async () => {
+    query.mockResolvedValueOnce({ items: [usageLog], total: 10001, pages: 501, total_is_lower_bound: true })
+      .mockResolvedValueOnce({ items: [usageLog], total: 37, pages: 2 })
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const pagination = wrapper.getComponent({ name: 'Pagination' })
+    expect(pagination.props('total')).toBe(10001)
+    expect(pagination.props('totalIsLowerBound')).toBe(true)
+
+    pagination.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(pagination.props('total')).toBe(37)
+    expect(pagination.props('totalIsLowerBound')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps paging past an estimated total until a short page arrives', async () => {
+    // 后端对超大结果集只报“至少 10001 条”；实际有 2 个满页 + 1 个零头页。
+    const fullPage = Array.from({ length: 1000 }, (_, i) => ({ ...usageLog, id: i + 1 }))
+    query.mockImplementation((params: { page: number; page_size: number }) => {
+      if (params.page_size !== 1000) return Promise.resolve({ items: [usageLog], total: 10001, pages: 501 })
+      if (params.page <= 2) return Promise.resolve({ items: fullPage, total: 1, pages: 1 })
+      return Promise.resolve({ items: [usageLog], total: 1, pages: 1 })
+    })
+    const wrapper = mountUsageView()
+    await flushPromises()
+
+    const originalCreateObjectURL = window.URL.createObjectURL
+    const originalRevokeObjectURL = window.URL.revokeObjectURL
+    let csvContent = ''
+    const OriginalBlob = globalThis.Blob
+    vi.stubGlobal('Blob', vi.fn((parts: BlobPart[], options?: BlobPropertyBag) => {
+      csvContent = parts.map((part) => String(part)).join('')
+      return new OriginalBlob(parts, options)
+    }))
+    window.URL.createObjectURL = vi.fn(() => 'blob:usage-export') as typeof window.URL.createObjectURL
+    window.URL.revokeObjectURL = vi.fn()
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      query.mockClear()
+      await (wrapper.vm as any).exportToCSV()
+
+      const exportPages = query.mock.calls
+        .filter((call) => call[0].page_size === 1000)
+        .map((call) => call[0].page)
+      expect(exportPages).toEqual([1, 2, 3])
+      expect(csvContent.trim().split('\n').length).toBe(1 + 2001)
+      expect(showSuccess).toHaveBeenCalledWith('Export success')
+    } finally {
+      vi.unstubAllGlobals()
+      window.URL.createObjectURL = originalCreateObjectURL
+      window.URL.revokeObjectURL = originalRevokeObjectURL
+      clickSpy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('waits for Retry-After and retries the same page when export is rate limited', async () => {
     const wrapper = mountUsageView()
     await flushPromises()

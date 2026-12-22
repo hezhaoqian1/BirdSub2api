@@ -294,7 +294,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	auditLogHandler := admin.NewAuditLogHandler(auditLogService, totpService)
 	upstreamBalanceHTTP := repository.NewUpstreamBalanceHTTP(configConfig)
 	upstreamBalanceService := service.ProvideUpstreamBalanceService(db, accountRepository, proxyRepository, upstreamBalanceHTTP, secretEncryptor, configConfig)
-	securityAlertService := service.ProvideSecurityAlertService(db, settingService, leaderLockCache, auditLogService, upstreamBalanceService)
+	securityAlertService := service.ProvideSecurityAlertService(db, settingService, leaderLockCache, auditLogService, upstreamBalanceService, billingCacheService)
 	securityAlertHandler := admin.NewSecurityAlertHandler(securityAlertService)
 	profitStatsRepository := repository.NewProfitStatsRepository(db)
 	profitStatsService := service.NewProfitStatsService(profitStatsRepository, accountRepository, settingRepository, dashboardAggregationService)

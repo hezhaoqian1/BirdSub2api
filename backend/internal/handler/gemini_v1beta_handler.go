@@ -109,13 +109,15 @@ func (h *GatewayHandler) GeminiV1BetaListModels(c *gin.Context) {
 			return
 		}
 		markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts: "+err.Error())
+		logNoAvailableAccounts(c, err)
+		googleError(c, http.StatusServiceUnavailable, noAvailableAccountsClientMessage)
 		return
 	}
 
 	res, err := h.geminiCompatService.ForwardListModelsWithQuery(c.Request.Context(), account, listQuery)
 	if err != nil {
-		googleError(c, http.StatusBadGateway, err.Error())
+		logger.L().Warn("gemini.models_endpoint_upstream_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		googleError(c, http.StatusBadGateway, upstreamRequestFailedClientMessage)
 		return
 	}
 	if shouldFallbackGeminiModels(res) {
@@ -308,13 +310,15 @@ func (h *GatewayHandler) GeminiV1BetaGetModel(c *gin.Context) {
 			return
 		}
 		markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-		googleError(c, http.StatusServiceUnavailable, "No available Gemini accounts: "+err.Error())
+		logNoAvailableAccounts(c, err)
+		googleError(c, http.StatusServiceUnavailable, noAvailableAccountsClientMessage)
 		return
 	}
 
 	res, err := h.geminiCompatService.ForwardGetModel(c.Request.Context(), account, modelName)
 	if err != nil {
-		googleError(c, http.StatusBadGateway, err.Error())
+		logger.L().Warn("gemini.models_endpoint_upstream_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+		googleError(c, http.StatusBadGateway, upstreamRequestFailedClientMessage)
 		return
 	}
 	if shouldFallbackGeminiModel(modelName, res) {
@@ -629,7 +633,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
 				if !cls.ModelNotFound {
-					cls.Message = "No available Gemini accounts: " + err.Error()
+					logNoAvailableAccounts(c, err)
+					cls.Message = noAvailableAccountsClientMessage
 				}
 				cls = customizeCompositeNoAccountResponse(c, apiKey, err, cls)
 				googleError(c, cls.Status, cls.Message)

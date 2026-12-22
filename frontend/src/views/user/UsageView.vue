@@ -200,6 +200,7 @@
           v-if="pagination.total > 0"
           :page="pagination.page"
           :total="pagination.total"
+          :total-is-lower-bound="pagination.totalIsLowerBound"
           :page-size="pagination.page_size"
           @update:page="handlePageChange"
           @update:pageSize="handlePageSizeChange"
@@ -378,6 +379,7 @@ const pagination = reactive({
   page: 1,
   page_size: getPersistedPageSize(),
   total: 0,
+  totalIsLowerBound: false,
 })
 const sortState = reactive({
   sort_by: 'created_at',
@@ -462,6 +464,7 @@ const loadLogs = async () => {
     if (!controller.signal.aborted) {
       usageLogs.value = res.items
       pagination.total = res.total
+      pagination.totalIsLowerBound = res.total_is_lower_bound === true
     }
   } catch (error: any) {
     if (error?.name !== 'AbortError' && error?.code !== 'ERR_CANCELED') {
@@ -671,10 +674,14 @@ const exportToCSV = async () => {
   try {
     const allLogs: UsageLog[] = []
     const exportParams = buildUsageListParams(1, EXPORT_PAGE_SIZE)
-    const totalPages = Math.ceil(pagination.total / EXPORT_PAGE_SIZE)
-    for (let page = 1; page <= totalPages; page++) {
+    // 列表接口对超大结果集只返回“至少这么多”的总数，不能只按总数算页数：
+    // 满页就继续翻，直到拿到不满一页、且已翻过总数承诺的页数为止。
+    for (let page = 1; ; page++) {
       const response = await queryExportPage({ ...exportParams, page })
-      allLogs.push(...response.items)
+      const items = response.items || []
+      allLogs.push(...items)
+      const knownPages = Math.ceil((response.total ?? 0) / EXPORT_PAGE_SIZE)
+      if (items.length < EXPORT_PAGE_SIZE && page >= knownPages) break
     }
     if (allLogs.length === 0) {
       appStore.showWarning(t('usage.noDataToExport'))

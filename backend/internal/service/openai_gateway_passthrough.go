@@ -1392,9 +1392,54 @@ func openAIStreamAddedEventStartsClientOutput(payload []byte, eventType string) 
 	}
 }
 
+// openAIStreamEventIsSilentAudioPlaceholder 识别"排队占位帧"：部分中转上游在
+// 请求排队期间先推一帧 response.audio.delta（或 response.output_audio.delta），
+// delta 为空或是全零字节的 base64（形如 "AAAAAAAAAAAAAAAA"），随后长时间静默，
+// 等真正轮到这次请求才把回答一次性吐出。这种帧不携带任何模型输出：既不能算
+// 首 token（否则 first_token_ms 永远是 1~2 秒，掩盖排队），也不能解除首字超时
+// （否则排队卡死的请求无法换号）。真实音频若以静音开头，只会让首字时间顺延
+// 到第一帧非静音数据，可以接受。
+func openAIStreamEventIsSilentAudioPlaceholder(data, eventType string) bool {
+	eventType = strings.TrimSpace(eventType)
+	if eventType == "" {
+		// 快速排除：绝大多数事件不是音频增量，不必解析 JSON。
+		if !strings.Contains(data, "audio.delta") {
+			return false
+		}
+		eventType = strings.TrimSpace(gjson.Get(data, "type").String())
+	}
+	if eventType != "response.audio.delta" && eventType != "response.output_audio.delta" {
+		return false
+	}
+	delta := gjson.Get(data, "delta")
+	if !delta.Exists() || delta.Type == gjson.Null {
+		return true
+	}
+	if delta.Type != gjson.String {
+		return false
+	}
+	return isSilentBase64Audio(delta.Str)
+}
+
+// isSilentBase64Audio 判断 base64 文本解码后是否全为零字节（或为空）。
+// 全零字节的标准 base64 只会由 'A' 和填充符 '=' 组成，无需真正解码。
+func isSilentBase64Audio(encoded string) bool {
+	for i := 0; i < len(encoded); i++ {
+		switch encoded[i] {
+		case 'A', '=', ' ', '\n', '\r', '\t':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func openAIStreamDataStartsClientOutput(data, eventType string) bool {
 	trimmed := strings.TrimSpace(data)
 	if trimmed == "" {
+		return false
+	}
+	if openAIStreamEventIsSilentAudioPlaceholder(trimmed, eventType) {
 		return false
 	}
 	field := ""
@@ -1452,6 +1497,9 @@ func openAIStreamDataStartsVisibleOutput(data, eventType string) bool {
 	if eventType == "" {
 		eventType = strings.TrimSpace(gjson.Get(trimmed, "type").String())
 	}
+	if openAIStreamEventIsSilentAudioPlaceholder(trimmed, eventType) {
+		return false
+	}
 	if strings.HasSuffix(eventType, ".delta") {
 		delta := gjson.Get(trimmed, "delta")
 		return delta.Exists() && delta.String() != ""
@@ -1502,6 +1550,9 @@ func openAIStreamDataStartsSemanticTTFT(data, eventType string) bool {
 		payload := []byte(trimmed)
 		return !openAIStreamFailedEventShouldFailover(payload, extractOpenAISSEErrorMessage(payload))
 	default:
+		if openAIStreamEventIsSilentAudioPlaceholder(trimmed, eventType) {
+			return false
+		}
 		return !openAIStreamEventIsMetadata(eventType)
 	}
 }
