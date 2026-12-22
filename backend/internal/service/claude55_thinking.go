@@ -8,14 +8,15 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// adaptThinkingToClaude55 replaces a thinking mode that a Claude 5.5 model
+// adaptThinkingToClaude55 replaces a thinking mode that a Claude 5.5 / 5.6 model
 // rejects with the nearest mode it accepts: enabled becomes adaptive without
 // budget_tokens, and on Sonnet 5.5 disabled becomes between_tools.
 //
-// The 5.5 family (except Haiku 5.5) cannot switch thinking off. When a client
+// The 5.5 and 5.6 families (except Haiku 5.5) cannot switch thinking off. When a client
 // explicitly asks for disabled we keep the request alive by degrading it to an
 // accepted mode, instead of returning a 400:
-//   - opus-5-5 / fable-5-2 / mythos-5-2: adaptive + medium effort
+//   - opus-5-6 / sonnet-5-6 / opus-5-5 / fable-5-2 / mythos-5-2: adaptive + medium
+//     effort (5.6 has no between_tools, so Sonnet 5.6 follows the Opus rule)
 //   - sonnet-5-5: between_tools + medium effort
 //   - haiku-5-5: disabled is legal at low/medium/high, so it is kept; effort
 //     above high is clamped to high.
