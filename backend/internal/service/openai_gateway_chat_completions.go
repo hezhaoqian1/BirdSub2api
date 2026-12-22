@@ -968,6 +968,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	var usage OpenAIUsage
 	var firstTokenMs *int
 	firstChunk := true
+	// 与 Responses 路径同一口径：response.created / queued 等前导事件和排队占位帧
+	// 不算首 token，否则排队中的上游会把 first_token_ms 固定在一两秒。
+	ttftMode := s.openAITTFTMode(c.Request.Context())
 	clientDisconnected := false
 	clientOutputStarted := false
 	pendingSSE := make([]string, 0, 4)
@@ -1023,7 +1026,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	processDataLine := func(payload string) bool {
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-		if firstChunk {
+		if firstChunk && openAIStreamDataStartsTTFT(payload, "", false, ttftMode) {
 			firstChunk = false
 			ms := int(time.Since(startTime).Milliseconds())
 			firstTokenMs = &ms
