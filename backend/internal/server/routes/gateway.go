@@ -50,7 +50,11 @@ func RegisterGatewayRoutes(
 		bodyLimit(c)
 	}
 	clientRequestID := middleware.ClientRequestID()
-	opsErrorLogger := handler.OpsErrorLoggerMiddleware(opsService)
+	// 错误响应脱敏包在运维错误记录的外层：运维日志留原文，客户端拿清理后的版本。
+	opsErrorLogger := middleware.ClientErrorPrivacy(
+		!cfg.Gateway.ClientErrorPrivacyDisabled,
+		handler.OpsErrorLoggerMiddleware(opsService),
+	)
 	endpointNorm := handler.InboundEndpointMiddleware()
 	var videoReadEnabled func(context.Context, *service.APIKey) bool
 	if h != nil && h.OpenAIGateway != nil {
