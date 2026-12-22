@@ -7,7 +7,9 @@ import "strings"
 func glmPricingModel(model string) string {
 	modelLower := strings.ToLower(strings.TrimSpace(model))
 	switch {
-	case strings.Contains(modelLower, "glm-5.3-flashx"):
+	case strings.Contains(modelLower, "glm-5.4"):
+		return "glm-5.4"
+	case strings.Contains(modelLower, "glm-5.3-flashx") || strings.Contains(modelLower, "glm-5.3flashx"):
 		return "glm-5.3-flashx"
 	case strings.Contains(modelLower, "glm-5.3-flash") || strings.Contains(modelLower, "glm-5.3flash"):
 		return "glm-5.3-flash"
@@ -51,7 +53,7 @@ func glmPricingModel(model string) string {
 // glm-4.5-x / glm-4.5-airx / glm-4-32b-0414-128k have no official CNY price
 // any more and keep their legacy fallback cards in initFallbackPricing.
 var glmCNYCardModels = []string{
-	"glm-5.3", "glm-5.3-flashx", "glm-5.3-flash", "glm-5.3-prime", "glm-5.2",
+	"glm-5.4", "glm-5.3", "glm-5.3-flashx", "glm-5.3-flash", "glm-5.3-prime", "glm-5.2",
 	"glm-5.1", "glm-5-turbo", "glm-5", "glm-4.7", "glm-4.7-flashx", "glm-4.7-flash",
 	"glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash",
 }
@@ -75,11 +77,11 @@ func glmTieredPricing(input, output, cacheRead, longInput, longOutput float64) *
 
 // glmDefaultPricing uses CNY list-price numbers as USD-denominated site credits.
 // ¥1 buys $1 credit; these are not converted z.ai international USD prices.
-// Source (2026-10-29): https://docs.bigmodel.cn/cn/guide/start/pricing
+// Source (2026-10-29; glm-5.4 checked 2026-12-22): https://docs.bigmodel.cn/cn/guide/start/pricing
 // glm-5.3-prime: https://help.aliyun.com/zh/model-studio/model-pricing (华北2).
 func glmDefaultPricing(model string) *ModelPricing {
 	switch glmPricingModel(model) {
-	case "glm-5.3", "glm-5.2":
+	case "glm-5.4", "glm-5.3", "glm-5.2":
 		return &ModelPricing{InputPricePerToken: 8e-6, OutputPricePerToken: 28e-6, CacheReadPricePerToken: 2e-6}
 	// FlashX-Legal 与 FlashX 同价，经子串匹配归入同一档。
 	case "glm-5.3-flashx":

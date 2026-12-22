@@ -144,6 +144,38 @@ func TestGetModelPricing_JevLatestInputOnlyAndChannelOverride(t *testing.T) {
 	require.Equal(t, output, pricing.OutputPricePerToken)
 }
 
+func TestGetModelPricing_JevAndClefFallback(t *testing.T) {
+	svc := newTestBillingService()
+
+	tests := []struct {
+		model string
+		input float64
+	}{
+		{"jev-latest", 0.042 / 1_000_000},
+		{"jev-1.16.0", 0.042 / 1_000_000},
+		{"jev-1.14.0", 0.042 / 1_000_000},
+		{"jev-1.13.0", 0.042 / 1_000_000},
+		{"jev-preview", 0.042 / 1_000_000},
+		{"clef", 0.24 / 1_000_000},
+		{"clef-2", 0.24 / 1_000_000},
+		{"clef:27b", 0.24 / 1_000_000},
+		{"clef-2:35b-a3b", 0.24 / 1_000_000},
+	}
+
+	for _, tt := range tests {
+		pricing, err := svc.GetModelPricing(tt.model)
+		require.NoError(t, err, "模型 %s", tt.model)
+		require.InDelta(t, tt.input, pricing.InputPricePerToken, 1e-15, "模型 %s 输入价格", tt.model)
+		require.Zero(t, pricing.OutputPricePerToken, "模型 %s 输出价格", tt.model)
+	}
+
+	// 未列出的模型仍须拒绝，避免 clef/jev 匹配过度放宽。
+	for _, model := range []string{"clef-unknown", "xclef", "jev"} {
+		_, err := svc.GetModelPricing(model)
+		require.Error(t, err, "模型 %s 不应匹配内置回退价", model)
+	}
+}
+
 // issue #3394: fallback warn 应按模型名去重,每个模型每进程最多打一条,
 // 避免热路径每请求刷屏 ops_system_logs。
 func TestGetModelPricing_FallbackWarnLoggedOncePerModel(t *testing.T) {
@@ -207,6 +239,34 @@ func TestGetModelPricing_GLM53PrimeUsesOwnPrice(t *testing.T) {
 		require.InDelta(t, 56e-6, got.OutputPricePerToken, 1e-12, model)
 		require.InDelta(t, 4e-6, got.CacheReadPricePerToken, 1e-12, model)
 	}
+}
+
+// 回归:glm-5.4 必须命中自己的兜底价,不能被 strings.Contains("glm-5") 抢成 glm-5 价。
+// Fork 按 bigmodel.cn 人民币价计费（¥1 = $1）,glm-5.4 与 glm-5.3 同价:¥8 / ¥28 / 缓存 ¥2。
+func TestGetModelPricing_GLM54UsesOwnPrice(t *testing.T) {
+	svc := newTestBillingService()
+
+	got, err := svc.GetModelPricing("glm-5.4")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	require.InDelta(t, 8e-6, got.InputPricePerToken, 1e-12)
+	require.InDelta(t, 28e-6, got.OutputPricePerToken, 1e-12)
+	require.InDelta(t, 2e-6, got.CacheReadPricePerToken, 1e-12)
+}
+
+// 回归:glm-5.3-flashx 必须命中自己的兜底价,不能被 strings.Contains("glm-5.3-flash") 抢成 flash 价。
+// Fork 按 bigmodel.cn 人民币价计费（¥1 = $1）:¥2 / ¥7 / 缓存 ¥0.57。
+func TestGetModelPricing_GLM53FlashXUsesOwnPrice(t *testing.T) {
+	svc := newTestBillingService()
+
+	got, err := svc.GetModelPricing("glm-5.3-flashx")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+
+	require.InDelta(t, 2e-6, got.InputPricePerToken, 1e-12)
+	require.InDelta(t, 7e-6, got.OutputPricePerToken, 1e-12)
+	require.InDelta(t, 0.57e-6, got.CacheReadPricePerToken, 1e-12)
 }
 
 func TestGetModelPricing_UnknownClaudeModelFallsBackToSonnet(t *testing.T) {
@@ -583,11 +643,32 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 
 		// ---- 智谱 GLM（人民币数值口径，¥1=$1 额度）----
 		{
+			name:              "glm 5.4 flagship",
+			model:             "glm-5.4",
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
+		},
+		{
+			name:              "glm 5.4 uppercase",
+			model:             "GLM-5.4",
+			expectedInput:     8e-6,
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
+		},
+		{
 			name:              "glm 5.3 flagship",
 			model:             "glm-5.3",
 			expectedInput:     8e-6,
 			expectedOutput:    floatPtr(28e-6),
 			expectedCacheRead: floatPtr(2e-6),
+		},
+		{
+			name:              "glm 5.3 flashx",
+			model:             "glm-5.3-flashx",
+			expectedInput:     2e-6,
+			expectedOutput:    floatPtr(7e-6),
+			expectedCacheRead: floatPtr(0.57e-6),
 		},
 		{
 			name:              "glm 5.3 flash",
@@ -693,11 +774,32 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 			expectedInput:  0.1e-6,
 			expectedOutput: floatPtr(0.1e-6),
 		},
-		// 关键：5.1 / 5.2 / 5.3 必须先于 5 匹配（避免被 glm-5 抢走）
+		// 关键：5.1 / 5.2 / 5.3 / 5.4 必须先于 5 匹配（避免被 glm-5 抢走）
+		{
+			name:              "glm 5.4 vs glm 5 ordering (verbatim 5.4)",
+			model:             "glm-5.4",
+			expectedInput:     8e-6, // = glm-5.4 价格（不是 glm-5 的 4e-6）
+			expectedOutput:    floatPtr(28e-6),
+			expectedCacheRead: floatPtr(2e-6),
+		},
 		{
 			name:              "glm 5.3-flash vs glm 5.3 ordering (verbatim 5.3-flash)",
 			model:             "glm-5.3-flash",
 			expectedInput:     0.8e-6, // = glm-5.3-flash 价格（不是 glm-5.3 的 8e-6，更不是 glm-5 的 4e-6）
+			expectedOutput:    floatPtr(2.8e-6),
+			expectedCacheRead: floatPtr(0.23e-6),
+		},
+		{
+			name:              "glm 5.3 flashx vs flash ordering",
+			model:             "GLM-5.3-FlashX",
+			expectedInput:     2e-6, // = glm-5.3-flashx 价格（不是 glm-5.3-flash 的 0.8e-6）
+			expectedOutput:    floatPtr(7e-6),
+			expectedCacheRead: floatPtr(0.57e-6),
+		},
+		{
+			name:              "glm 5.3 flash no space alias stays flash",
+			model:             "glm-5.3flash",
+			expectedInput:     0.8e-6, // 无空格别名仍解析为 glm-5.3-flash
 			expectedOutput:    floatPtr(2.8e-6),
 			expectedCacheRead: floatPtr(0.23e-6),
 		},
@@ -2295,7 +2397,11 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 				}
 			})
 		}
-		for _, model := range []string{"claude-opus-5-5", "anthropic/claude-opus-5.5"} {
+		for _, model := range []string{
+			"claude-opus-5-5", "anthropic/claude-opus-5.5",
+			"claude-opus-5-6", "anthropic/claude-opus-5.6",
+			"global.anthropic.claude-opus-5-6",
+		} {
 			t.Run(source+"/"+model, func(t *testing.T) {
 				tokens := UsageTokens{InputTokens: 300000, OutputTokens: 500, CacheReadTokens: 1000, CacheCreationTokens: 1000, CacheCreation5mTokens: 400, CacheCreation1hTokens: 600}
 				for tier, mult := range map[string]float64{"": 1, "fast": 2} {
@@ -2312,6 +2418,9 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 		for _, model := range []string{
 			"claude-sonnet-5-5",
 			"anthropic/claude-sonnet-5.5",
+			"claude-sonnet-5-6",
+			"anthropic/claude-sonnet-5.6",
+			"global.anthropic.claude-sonnet-5-6",
 			"us.anthropic.claude-sonnet-5-5",
 		} {
 			t.Run(source+"/"+model, func(t *testing.T) {
@@ -2324,10 +2433,26 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 				require.NoError(t, err)
 				require.InDelta(t, 100_000*2e-6, cost.InputCost, 1e-10)
 				require.InDelta(t, 400*2.5e-6+600*4e-6, cost.CacheCreationCost, 1e-10)
-				// Sonnet 5.5 cache hits cost 5% of the $2/MTok input price (#8378).
+				// Sonnet 5.5/5.6 cache hits cost 5% of the $2/MTok input price (#8378).
 				require.InDelta(t, 1000*0.1e-6, cost.CacheReadCost, 1e-10)
 				require.InDelta(t, 500*10e-6, cost.OutputCost, 1e-10)
 				require.False(t, cost.LongContextBillingApplied)
+			})
+		}
+		// Verify Antigravity thinking-tier aliases retain base 5.5/5.6 rates even
+		// when PricingService is unavailable (hardcoded fallback path).
+		for model, wantInput := range map[string]float64{
+			"claude-opus-5-6-high":     4e-6,
+			"claude-opus-5-6-medium":   4e-6,
+			"claude-opus-5-5-high":     4e-6,
+			"claude-sonnet-5-6-high":   2e-6,
+			"claude-sonnet-5-6-low":    2e-6,
+			"claude-sonnet-5-5-medium": 2e-6,
+		} {
+			t.Run(source+"/tier/"+model, func(t *testing.T) {
+				p, err := svc.GetModelPricing(model)
+				require.NoError(t, err)
+				require.InDelta(t, wantInput, p.InputPricePerToken, 1e-12)
 			})
 		}
 		// claude-haiku-5-5：prompt 超 100k tokens 整单 5x（官方定价），
@@ -2362,7 +2487,7 @@ func TestNewModelPricingCatalogFallbackAndContext(t *testing.T) {
 
 func TestNewModelPricingChannelOverridesAndFamilyIsolation(t *testing.T) {
 	svc := newTestBillingService()
-	for _, model := range []string{"gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "claude-opus-5-5"} {
+	for _, model := range []string{"gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"} {
 		t.Run(model, func(t *testing.T) {
 			zero := 0.0
 			prices, err := svc.GetModelPricingWithChannel(model, &ChannelModelPricing{InputPrice: &zero, OutputPrice: &zero, CacheWritePrice: &zero, CacheReadPrice: &zero})
