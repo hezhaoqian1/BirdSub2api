@@ -1,13 +1,12 @@
-# Muse 2.0 视频和图片接口
+# Muse 2.0 视频接口
 
 | 模型 | 用途 | 输出 |
 |---|---|---|
 | `muse-video-2.0` | 文字、图片、视频生成视频 | MP4，720p，4–30 秒，带声音 |
-| `muse-image-2.0` | 生成图片、按参考图改图 | 约 2K（16:9 为 2048×1152） |
 
 - **接口地址：** `https://birdapi.up.railway.app/v1`
-- **鉴权：** 请求头 `Authorization: Bearer <你的 API Key>`。Key 要建在支持这两个模型的分组下。
-- **计费：** 视频按秒，图片按张，单价见分组说明。生成失败不收费。
+- **鉴权：** 请求头 `Authorization: Bearer <你的 API Key>`。Key 要建在支持这个模型的分组下。
+- **计费：** 按视频秒数收费，单价见分组说明。生成失败不收费。
 
 下面的命令都用到这两个变量，先设置好：
 
@@ -206,67 +205,6 @@ curl "$BASE_URL/videos" \
 | `seed` | 整数 | 随机种子 |
 
 清晰度固定 720p（16:9 为 1280×720），不能调整，每次生成 1 条。传了表里没有的参数会返回 400。
-
-## 生成图片
-
-`POST /images/generations`，一般几十秒内直接返回结果，不用查询。客户端超时建议设为 3 分钟以上。
-
-```bash
-curl "$BASE_URL/images/generations" \
-  -H "Authorization: Bearer $API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "muse-image-2.0",
-    "prompt": "湖面上停着一艘红帆船，远处是白色灯塔，清晨薄雾",
-    "aspect_ratio": "16:9"
-  }'
-```
-
-```json
-{"created": 1798000000, "data": [{"url": "https://..."}]}
-```
-
-图片链接 24 小时内有效，请及时保存。
-
-### 按参考图生成
-
-图片有公网链接时，用 `images` 传，最多 10 张：
-
-```json
-{
-  "model": "muse-image-2.0",
-  "prompt": "保留第一张图的船，放到第二张图的海湾里",
-  "images": ["https://example.com/boat.png", "https://example.com/bay.png"]
-}
-```
-
-本地图片用 `POST /images/edits` 上传，多张图就重复写 `image[]`：
-
-```bash
-curl "$BASE_URL/images/edits" \
-  -H "Authorization: Bearer $API_KEY" \
-  -F model=muse-image-2.0 \
-  -F prompt="保持主体不变，把背景换成傍晚的海边" \
-  -F "image[]=@./first.png"
-```
-
-### 图片参数
-
-只有 `model` 和 `prompt` 必填。
-
-| 参数 | 类型 | 说明 |
-|---|---|---|
-| `prompt` | 字符串 | 画面描述或修改要求 |
-| `n` | 整数 | 1–4 张，默认 1；按实际返回的张数收费 |
-| `aspect_ratio` | 字符串 | `1:1` `16:9` `9:16` `4:3` `3:4` `3:2` `2:3`。也可以用 `size` 传像素，如 `1024x1024` |
-| `images` | 素材数组 | 参考图，最多 10 张 |
-| `style` | 字符串 | 如 `photorealistic` `anime` `cinematic` `3d` `vivid` `natural` |
-| `negative_prompt` | 字符串 | 不想出现的内容 |
-| `output_format` | 字符串 | `webp` `png` `jpeg` |
-| `response_format` | 字符串 | `url`（默认）或 `b64_json` |
-| `seed` | 整数 | 随机种子 |
-
-不支持 `mask` 局部重绘、透明背景、流式返回和 `async`。
 
 ## 报错
 
