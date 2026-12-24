@@ -2542,6 +2542,40 @@
         </div>
       </div>
 
+      <!-- DeepSeek API Key：关思考改用 reasoning_effort=none -->
+      <div
+        v-if="account?.platform === 'deepseek' && account?.type === 'apikey'"
+        class="border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div class="flex items-center justify-between gap-4">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.deepseek.thinkingOffViaEffort') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.deepseek.thinkingOffViaEffortDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="deepseek-thinking-off-via-effort-toggle"
+            :aria-checked="deepseekThinkingOffViaEffort"
+            :aria-label="t('admin.accounts.deepseek.thinkingOffViaEffort')"
+            @click="deepseekThinkingOffViaEffort = !deepseekThinkingOffViaEffort"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              deepseekThinkingOffViaEffort ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                deepseekThinkingOffViaEffort ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+      </div>
+
       <!-- Anthropic API Key 签名整流：按账号覆盖全局开关 -->
       <div
         v-if="account?.platform === 'anthropic' && account?.type === 'apikey'"
@@ -4492,6 +4526,7 @@ const anthropicPassthroughEnabled = ref(false)
 // 签名整流按账号覆盖：default 跟随全局 / enabled 始终整流 / disabled 不整流
 const signatureRectifierMode = ref<'default' | 'enabled' | 'disabled'>('default')
 const anthropicForceUpstreamStreamEnabled = ref(false)
+const deepseekThinkingOffViaEffort = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
@@ -5086,6 +5121,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   anthropicPassthroughEnabled.value = false
   signatureRectifierMode.value = 'default'
   anthropicForceUpstreamStreamEnabled.value = false
+  deepseekThinkingOffViaEffort.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
@@ -5176,6 +5212,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     if (compactMappings && typeof compactMappings === 'object') {
       openAICompactModelMappings.value = Object.entries(compactMappings).map(([from, to]) => ({ from, to }))
     }
+  }
+  if (newAccount.platform === 'deepseek' && newAccount.type === 'apikey') {
+    deepseekThinkingOffViaEffort.value = extra?.deepseek_thinking_off_via_effort === true
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
@@ -6694,6 +6733,18 @@ const handleSubmit = async () => {
         delete newExtra.custom_base_url
       }
 
+      updatePayload.extra = newExtra
+    }
+
+    // DeepSeek API Key：关思考改写开关，缺省即关闭，不写空值
+    if (props.account.platform === 'deepseek' && props.account.type === 'apikey') {
+      const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
+      const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (deepseekThinkingOffViaEffort.value) {
+        newExtra.deepseek_thinking_off_via_effort = true
+      } else {
+        delete newExtra.deepseek_thinking_off_via_effort
+      }
       updatePayload.extra = newExtra
     }
 

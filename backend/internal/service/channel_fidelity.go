@@ -587,6 +587,8 @@ func (p *channelFidelityProber) doProbe(ctx context.Context, t fidelityTarget, p
 	if err != nil {
 		return fail("无法构造体检请求", nil)
 	}
+	// 与真实转发一致：账号开启了改写开关时，体检也走客户实际会用到的写法。
+	body = rewriteDeepSeekChatDisabledThinking(a, body)
 
 	ctx, cancel := context.WithTimeout(ctx, fidelityProbeTimeout)
 	defer cancel()

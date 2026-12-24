@@ -862,6 +862,11 @@ export default {
         fileReadFailed: 'Failed to read the selected file',
         noResponseBody: 'No response body from server'
       },
+      deepseek: {
+        thinkingOffViaEffort: 'Turn thinking off with reasoning_effort=none',
+        thinkingOffViaEffortDesc:
+          'When a client sends thinking.type=disabled, forward only reasoning_effort=none instead. Use for upstreams that ignore disabled and keep thinking. Other requests are unchanged. Off by default.'
+      },
       anthropic: {
         apiKeyPassthrough: 'Auto passthrough (auth only)',
         apiKeyPassthroughDesc:

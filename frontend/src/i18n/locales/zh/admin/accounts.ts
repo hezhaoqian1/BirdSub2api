@@ -981,6 +981,11 @@ export default {
         fileReadFailed: '读取所选文件失败',
         noResponseBody: '服务器未返回响应体'
       },
+      deepseek: {
+        thinkingOffViaEffort: '关思考改用 reasoning_effort=none',
+        thinkingOffViaEffortDesc:
+          '客户传 thinking.type=disabled 时，改成只传 reasoning_effort=none 再发给上游。用于上游会忽略 disabled、照样思考的渠道；其他请求不受影响，默认关闭。'
+      },
       anthropic: {
         apiKeyPassthrough: '自动透传（仅替换认证）',
         apiKeyPassthroughDesc:
