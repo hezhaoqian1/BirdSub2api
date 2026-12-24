@@ -7,12 +7,13 @@ import {
 } from '../groupsVideoModelPricing'
 
 describe('Grok video model pricing form', () => {
-  it('provides editable rows for both canonical Grok video families', () => {
+  it('provides editable rows for every canonical video family', () => {
     const form = createVideoModelPricesForm()
 
     expect(videoModelPriceFamilyRows(form).map(({ key }) => key)).toEqual([
       'grok-imagine-video',
-      'grok-imagine-video-1.5'
+      'grok-imagine-video-1.5',
+      'muse-video-2.0'
     ])
     expect(form['grok-imagine-video']['480p']).toBeNull()
     expect(form['grok-imagine-video-1.5']['1080p']).toBeNull()

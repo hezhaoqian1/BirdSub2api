@@ -1049,6 +1049,30 @@ type ConcurrencyConfig struct {
 	PingInterval int `mapstructure:"ping_interval"`
 }
 
+// MediaDownloadConfig 配置独立下载域名（deploy/media-download-worker）。
+// 网关把上游链接加密后放进下载链接，文件由该域名直接传给客户，不占网关带宽。
+type MediaDownloadConfig struct {
+	// BaseURL: 下载域名，如 https://dl.example.com
+	BaseURL string `mapstructure:"base_url"`
+	// Secret: 与下载服务共用的加密密钥，至少 32 个字符
+	Secret string `mapstructure:"secret"`
+	// LinkTTLHours: 链接有效期（小时），默认 24
+	LinkTTLHours int `mapstructure:"link_ttl_hours"`
+}
+
+// Active 返回下载域名是否可用：地址是 https 且密钥够长。
+func (c MediaDownloadConfig) Active() bool {
+	return strings.HasPrefix(strings.TrimSpace(c.BaseURL), "https://") && len(c.Secret) >= 32
+}
+
+// LinkTTL 返回下载链接有效期。
+func (c MediaDownloadConfig) LinkTTL() time.Duration {
+	if c.LinkTTLHours <= 0 {
+		return 24 * time.Hour
+	}
+	return time.Duration(c.LinkTTLHours) * time.Hour
+}
+
 type ImageConcurrencyConfig struct {
 	// Enabled: 是否启用图片生成独立并发限制，默认关闭以保持现有行为
 	Enabled bool `mapstructure:"enabled"`
@@ -1177,6 +1201,8 @@ type GatewayConfig struct {
 	OpenAIProxyStreamCircuit GatewayOpenAIProxyStreamCircuitConfig `mapstructure:"openai_proxy_stream_circuit"`
 	// ImageConcurrency: 图片生成独立并发限制配置（默认关闭）
 	ImageConcurrency ImageConcurrencyConfig `mapstructure:"image_concurrency"`
+	// MediaDownload: 图片 / 视频成片的独立下载域名，不配置时视频经网关下载
+	MediaDownload MediaDownloadConfig `mapstructure:"media_download"`
 
 	// HTTP 上游连接池配置（性能优化：支持高并发场景调优）
 	// MaxIdleConns: 所有主机的最大空闲连接总数
@@ -2722,6 +2748,9 @@ func setDefaults() {
 	viper.SetDefault("gateway.cn_providers.balance_check_enabled", true)
 	viper.SetDefault("gateway.cn_providers.balance_threshold", 0.5)
 	viper.SetDefault("gateway.cn_providers.balance_check_interval_minutes", 10)
+	viper.SetDefault("gateway.media_download.base_url", "")
+	viper.SetDefault("gateway.media_download.secret", "")
+	viper.SetDefault("gateway.media_download.link_ttl_hours", 24)
 	viper.SetDefault("gateway.image_concurrency.enabled", false)
 	viper.SetDefault("gateway.image_concurrency.max_concurrent_requests", 0)
 	viper.SetDefault("gateway.image_concurrency.overflow_mode", ImageConcurrencyOverflowModeReject)
