@@ -111,7 +111,8 @@ type channelIncident struct {
 	Level          int       `json:"level,omitempty"` // 推送时近 5 分钟客户看到的报错数，取最高的一次
 	Reminders      int       `json:"reminders,omitempty"`
 	// Told 已经告诉过的原因。同一次故障里原因常常来回变（限流、超时、5xx），只有出现新的原因才值得再说。
-	Told []incidentCause `json:"told,omitempty"`
+	Told    []incidentCause `json:"told,omitempty"`
+	Lowered bool            `json:"lowered,omitempty"` // 建议过调低优先级；同一次故障里不再改口说去掉模型
 
 	ProbePasses int       `json:"probe_passes,omitempty"`
 	NextProbeAt time.Time `json:"next_probe_at,omitzero"`
@@ -840,9 +841,10 @@ func (e *incidentEngine) advise(inc *channelIncident, st channelState, groups []
 	}
 	visible := st.Now.Visible >= incidentHurtVisible
 	switch {
-	case st.Now.Fail && e.canDropModels(inc, ch):
+	case st.Now.Fail && !inc.Lowered && e.canDropModels(inc, ch):
 		lines = append(lines, fmt.Sprintf("建议：从 #%d 的模型列表里先去掉 %s，好了再加回来；优先级不用动，其他模型不受影响", ch.ID, modelList(inc.Models)))
 	case target > ch.Priority:
+		inc.Lowered = true
 		lines = append(lines, fmt.Sprintf("建议：把 #%d 从 p%d 调到 p%d", ch.ID, ch.Priority, target))
 		if visible {
 			lines[0] += "；老对话最多还会粘 1 小时，要马上切走就先暂停它"
@@ -888,7 +890,7 @@ func (e *incidentEngine) partialLine(p takeoverPlan) []string {
 	if models := topKeys(t.models); len(models) > 0 && models[0] != "" {
 		what = modelList(models) + "（" + what + "）"
 	}
-	return []string{fmt.Sprintf("· 只有 %s 能切到 %s，约占 %.0f%% 的流量", what, t.ch.label(), p.covered*100)}
+	return []string{fmt.Sprintf("· 能切走的只有 %s，切到 %s，约占 %.0f%% 的流量", what, t.ch.label(), p.covered*100)}
 }
 
 // canDropModels 能不能只去掉坏掉的模型。列表删空等于放行所有模型，所以必须还剩别的。

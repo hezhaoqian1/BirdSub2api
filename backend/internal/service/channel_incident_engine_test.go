@@ -307,3 +307,26 @@ func TestIncidentNamesSickPeers(t *testing.T) {
 	require.NotEmpty(t, drafts)
 	require.Contains(t, drafts[0].Lines[1], "能接的 #58 渠道乙 自己也在出问题")
 }
+
+// 上游报错换了种说法，建议也不改口：先说了调优先级，就一直说调优先级。
+func TestIncidentAdviceStaysConsistent(t *testing.T) {
+	f := newIncidentFixture()
+	f.ok(41, 38, "gpt-6.1-sol", 0, 35, 20, 2.5)
+	f.fail(41, 38, "gpt-6.3-astra", 0, 6, 10, 8, 503, "Service temporarily unavailable")
+	f.ok(58, 38, "gpt-6.3-astra", 0, 35, 10, 2.5)
+	run := func(lowered bool) string {
+		e := testIncidentEngine(f,
+			testIncidentChannel(41, "渠道甲", "vendor-a", 1, []string{"gpt-6.3-astra", "gpt-6.1-sol"}, 38),
+			testIncidentChannel(58, "渠道乙", "vendor-b", 2, []string{"gpt-6.3-astra"}, 38))
+		if lowered {
+			e.incidents[channelKey{41, "GPT"}] = &channelIncident{Key: channelKey{41, "GPT"}, OpenedAt: f.now.Add(-2 * time.Hour), LastBadAt: f.now,
+				LastPushAt: f.now.Add(-2 * time.Hour), Pushed: true, Lowered: true, Priority: 1, Models: []string{"gpt-6.3-astra"},
+				Cause: incidentCauseLimit, Told: []incidentCause{incidentCauseLimit}, CountedTo: f.now}
+		}
+		drafts := e.run()
+		require.Len(t, drafts, 1)
+		return drafts[0].Lines[1]
+	}
+	require.Contains(t, run(false), "先去掉 gpt-6.3-astra")
+	require.Contains(t, run(true), "把 #41 从 p1 调到 p3")
+}
