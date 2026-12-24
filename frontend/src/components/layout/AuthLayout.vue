@@ -250,7 +250,8 @@ onMounted(() => {
 }
 
 .auth-form-mark { margin-bottom: 26px; }
-.auth-card { color: var(--bird-ink); }
+/* The global .auth-card::before draws a 4px color bar at the top edge; keep the title clear of it. */
+.auth-card { padding-top: 32px; color: var(--bird-ink); }
 .auth-card :deep(> .space-y-6 > .text-center:first-child) { text-align: left; }
 .auth-card :deep(> .space-y-6 > .text-center:first-child h2) {
   margin: 0;
@@ -302,6 +303,7 @@ onMounted(() => {
   .auth-index { flex-direction: row; gap: 0; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--bird-ink); padding: 0; }
   .auth-index a { flex: 1 0 auto; justify-content: center; padding: 0 16px; }
   .auth-workspace-inner { padding: 40px 18px 30px; }
+  .auth-card { padding-top: 26px; }
   .auth-card :deep(> .space-y-6 > .text-center:first-child h2) { font-size: 42px; }
   .auth-copyright { margin-top: 40px; }
 }
