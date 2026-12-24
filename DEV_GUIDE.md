@@ -21,7 +21,10 @@
 ```powershell
 docker run -d --name sub2api-pg -p 127.0.0.1:5432:5432 -e POSTGRES_USER=sub2api -e POSTGRES_PASSWORD=sub2api -e POSTGRES_DB=sub2api postgres:18.1-alpine3.23
 docker run -d --name sub2api-redis -p 127.0.0.1:6379:6379 redis:8.4-alpine
+do { Start-Sleep 1; docker exec sub2api-pg pg_isready -U sub2api -h 127.0.0.1 } until ($LASTEXITCODE -eq 0)
 ```
+
+最后一行会等到数据库可以连接。太早启动后端，它会报 `database connection failed` 并退出。
 
 提示端口被占用时，换一个左边的端口，并同步修改下一步的 `DATABASE_PORT` 或 `REDIS_PORT`。以后再开机，用 `docker start sub2api-pg sub2api-redis`。
 
@@ -38,7 +41,7 @@ $env:ADMIN_EMAIL='admin@example.com'; $env:ADMIN_PASSWORD='admin12345'
 go run ./cmd/server
 ```
 
-配置会写到 `backend/config.yaml`，之后直接 `go run ./cmd/server`。想从头再来，删掉 `backend/config.yaml`、`backend/.installed` 和两个容器。
+第一次编译要几分钟，之后很快。配置会写到 `backend/config.yaml`，之后直接 `go run ./cmd/server`。想从头再来，删掉 `backend/config.yaml`、`backend/.installed` 和两个容器。
 
 **3. 启动前端**（<http://127.0.0.1:3000>）
 
