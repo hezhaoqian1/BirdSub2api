@@ -1116,6 +1116,11 @@ func (s *AccountTestService) testGrokAccountConnection(c *gin.Context, account *
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 
+	// Muse 渠道只有按次收费的图片 / 视频接口，连通性测试只查模型列表，不产生费用。
+	if AccountServesMuseMedia(account) {
+		return s.testMuseMediaConnection(c, ctx, account, authToken)
+	}
+
 	// Explicit standalone / media modes always win over model id.
 	switch mode {
 	case AccountTestModeGrokSearch:

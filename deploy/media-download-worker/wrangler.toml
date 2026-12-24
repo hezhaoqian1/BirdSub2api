@@ -1,0 +1,9 @@
+name = "media-download"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+# 部署前把 pattern 换成实际下载域名；密钥用 `wrangler secret put MEDIA_DOWNLOAD_SECRET` 写入，不要写在这里。
+[[routes]]
+pattern = "dl.example.com"
+custom_domain = true

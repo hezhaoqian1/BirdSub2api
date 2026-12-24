@@ -471,7 +471,7 @@ func (s *OpenAIGatewayService) StoreGrokVideoPendingBilling(
 		pending.VideoResolution = NormalizeVideoBillingResolutionOrDefault(pending.VideoResolution)
 	}
 	if pending.VideoDurationSeconds > 0 {
-		pending.VideoDurationSeconds = NormalizeVideoBillingDurationSecondsOrDefault(pending.VideoDurationSeconds)
+		pending.VideoDurationSeconds = NormalizeVideoBillingDurationForModel(pending.Model, pending.VideoDurationSeconds)
 	}
 	// Always stamp create-accept time when missing so deferred duration_ms is E2E.
 	if strings.TrimSpace(pending.CreatedAt) == "" {
@@ -668,6 +668,9 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	}
 	if account.Platform != PlatformGrok {
 		return nil, fmt.Errorf("account platform %s is not supported for grok media", account.Platform)
+	}
+	if endpoint.RequiresRequestBody() && IsMuseMediaModel(gjson.GetBytes(body, "model").String()) {
+		return s.forwardMuseMedia(ctx, c, account, endpoint, body)
 	}
 
 	token, _, err := s.getRequestCredential(ctx, c, account)

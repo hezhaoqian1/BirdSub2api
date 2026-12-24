@@ -31,6 +31,18 @@ func NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds int) int {
 	return durationSeconds
 }
 
+// NormalizeVideoBillingDurationForModel 按模型的时长上限归一化计费秒数。
+// Muse 视频允许 4-30 秒，不能用 xAI 的 15 秒上限截断。
+func NormalizeVideoBillingDurationForModel(model string, durationSeconds int) int {
+	if !IsMuseVideoModel(model) {
+		return NormalizeVideoBillingDurationSecondsOrDefault(durationSeconds)
+	}
+	if durationSeconds <= 0 {
+		return museVideoDefaultSeconds
+	}
+	return min(max(durationSeconds, museVideoMinSeconds), museVideoMaxSeconds)
+}
+
 // LookupVideoBillingResolution 归一化分辨率并报告是否为已知档位。
 // 配置解析路径必须用它而不是 OrDefault：把无法识别的档位（如 "4k"、拼错的
 // "1080i"）静默折算成 480p，会让管理员配的高分辨率单价被挂到低分辨率档上。
