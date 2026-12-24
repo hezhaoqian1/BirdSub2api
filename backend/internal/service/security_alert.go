@@ -106,6 +106,9 @@ type SecurityAlertConfig struct {
 	ChannelQuotaErrorNotify bool `json:"channel_quota_error_notify"`
 	// ChannelMonitorNotify 渠道监控主模型连续 3 次检测失败时告警，恢复后再通知一次。
 	ChannelMonitorNotify bool `json:"channel_monitor_notify"`
+	// ChannelIncidentNotify 按真实请求诊断渠道故障：哪个渠道、哪些模型坏了，优先级该怎么调（见 channel_incident_engine.go）。
+	// 打开后，渠道监控的探测只在分组没有真实流量、或监控外部地址时才推送。
+	ChannelIncidentNotify bool `json:"channel_incident_notify"`
 	// ChannelFidelityNotify 渠道保真体检（system / 关闭思考 / JSON / prompt_tokens）复测确认不通过时告警，恢复后再通知一次。
 	ChannelFidelityNotify bool `json:"channel_fidelity_notify"`
 	// UserBalanceWatches 关注的用户及其余额提醒线。
@@ -153,6 +156,7 @@ func DefaultSecurityAlertConfig() SecurityAlertConfig {
 		ChannelRechargeNotify:      true,
 		ChannelQuotaErrorNotify:    true,
 		ChannelMonitorNotify:       true,
+		ChannelIncidentNotify:      true,
 		ChannelFidelityNotify:      true,
 		UserBalanceWatches:         []UserBalanceWatch{},
 		RechargeNotify:             true,
@@ -424,6 +428,13 @@ type SecurityAlertService struct {
 	lastFidelitySweepCheck  time.Time
 	fidelitySweepInProgress atomic.Bool
 
+	// 渠道故障诊断（见 channel_incident_store.go）。基线只在诊断 goroutine 里读写，由 incidentInProgress 保证同时只有一个。
+	incidentProber     *incidentProber
+	incidentInProgress atomic.Bool
+	incidentBase       map[channelKey]ttftHistogram
+	incidentServed     map[string]bool
+	incidentBaseAt     time.Time
+
 	// geminiFP Gemini VT 被动检测记录器（每个实例都写，见 gemini_vt_fingerprint.go）。
 	geminiFP *geminiFingerprintRecorder
 }
@@ -465,6 +476,11 @@ func (s *SecurityAlertService) Start() {
 	s.wg.Add(2)
 	go s.runObserver()
 	go s.runTicker()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runEgressSampler()
+	}()
 	if s.geminiFP != nil {
 		s.wg.Add(1)
 		go func() {

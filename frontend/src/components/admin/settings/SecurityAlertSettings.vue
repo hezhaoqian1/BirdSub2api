@@ -41,6 +41,13 @@
           </span>
         </label>
         <label class="flex items-start gap-2 text-sm">
+          <input v-model="form.channel_incident_notify" type="checkbox" class="mt-1" data-test="channel-incident-notify" />
+          <span>
+            <span class="font-medium text-gray-900 dark:text-white">{{ t('securityAlerts.channelIncidentNotify') }}</span>
+            <span class="block text-xs text-gray-500 dark:text-gray-400">{{ t('securityAlerts.channelIncidentHint') }}</span>
+          </span>
+        </label>
+        <label class="flex items-start gap-2 text-sm">
           <input v-model="form.channel_monitor_notify" type="checkbox" class="mt-1" data-test="channel-monitor-notify" />
           <span>
             <span class="font-medium text-gray-900 dark:text-white">{{ t('securityAlerts.channelMonitorNotify') }}</span>
@@ -152,7 +159,7 @@ import { isStepUpCancelled, useStepUp } from '@/composables/useStepUp'
 type NumberKey = 'channel_spend_floor' | 'channel_spend_multiplier' | 'channel_balance_check_minutes' |
   'channel_low_balance_usd' | 'channel_low_balance_cny' | 'channel_runway_hours' | 'channel_urgent_minutes' | 'channel_reject_threshold'
 // 只提交本卡片管理的字段；其余安全规则由服务端按原值合并保留。
-type EditableConfig = Required<Pick<SecurityAlertConfig, NumberKey | 'enabled' | 'channel_quota_error_notify' | 'channel_recharge_notify' | 'channel_monitor_notify' | 'channel_fidelity_notify' | 'user_balance_watches' |
+type EditableConfig = Required<Pick<SecurityAlertConfig, NumberKey | 'enabled' | 'channel_quota_error_notify' | 'channel_recharge_notify' | 'channel_monitor_notify' | 'channel_incident_notify' | 'channel_fidelity_notify' | 'user_balance_watches' |
   'recharge_notify' | 'recharge_expired_notify_cny' | 'recharge_stuck_minutes'>>
 interface UserInfo { email: string; balance: number; found: boolean }
 
@@ -207,6 +214,7 @@ function apply(next: SecurityAlertConfigView) {
     channel_quota_error_notify: c.channel_quota_error_notify,
     // 旧配置没有这个字段时按服务端默认（开启）处理。
     channel_monitor_notify: c.channel_monitor_notify ?? true,
+    channel_incident_notify: c.channel_incident_notify ?? true,
     channel_fidelity_notify: c.channel_fidelity_notify ?? true,
     // 旧配置没有充值提醒字段时按服务端默认处理。
     recharge_notify: c.recharge_notify ?? true,

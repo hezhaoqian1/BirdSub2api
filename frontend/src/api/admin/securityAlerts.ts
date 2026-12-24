@@ -23,6 +23,7 @@ export interface SecurityAlertConfig {
   channel_recharge_notify?: boolean
   channel_quota_error_notify: boolean
   channel_monitor_notify: boolean
+  channel_incident_notify: boolean
   /** 渠道保真体检复测确认不通过时推送，恢复后再推一次。 */
   channel_fidelity_notify: boolean
   /** 用户在线充值成功时每笔推送。 */

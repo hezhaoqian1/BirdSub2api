@@ -61,6 +61,7 @@ func (s *SecurityAlertService) runTick() {
 			s.checkSignupBurst(ctx, snap)
 		}
 		s.maybeStartBalanceSweep(snap)
+		s.maybeStartChannelIncidents(ctx, snap)
 		s.maybeDailyDigest(ctx, snap)
 	}
 	// 保真体检有自己的开关；告警总开关关闭时照常体检，只是不推送。
@@ -76,6 +77,7 @@ func (s *SecurityAlertService) runTick() {
 			slog.Warn("[SecurityAlert] balance sample cleanup failed", "error", err)
 		}
 		s.cleanupFidelityChecks(ctx)
+		s.cleanupChannelIncidents(ctx)
 		s.cleanupGeminiFingerprints(ctx)
 	}
 	if snap.cfg.Enabled {
@@ -484,6 +486,7 @@ func (s *SecurityAlertService) buildDailyDigest(ctx context.Context, snap securi
 		lines = append(lines, line)
 	}
 	lines = append(lines, s.buildBalanceDigestLines(ctx, snap.cfg, start, end)...)
+	lines = append(lines, s.buildIncidentDigestLines(ctx, start, end)...)
 	return append(lines, "这条日报每天都会发，哪天没收到说明告警通道出了问题。"), nil
 }
 

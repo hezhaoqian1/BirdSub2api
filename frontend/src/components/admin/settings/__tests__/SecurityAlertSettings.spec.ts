@@ -28,7 +28,7 @@ function configView(watches = [{ user_id: 12, threshold: 50, note: '大客户' }
       enabled: true, trusted_cidrs: ['39.144.0.0/16'], daily_digest_hour: 9,
       channel_spend_floor: 100, channel_spend_multiplier: 3, channel_balance_check_minutes: 10,
       channel_low_balance_usd: 20, channel_low_balance_cny: 100, channel_runway_hours: 6,
-      channel_quota_error_notify: true, channel_monitor_notify: true, channel_fidelity_notify: true, user_balance_watches: watches,
+      channel_quota_error_notify: true, channel_monitor_notify: true, channel_incident_notify: true, channel_fidelity_notify: true, user_balance_watches: watches,
       recharge_notify: true, recharge_expired_notify_cny: 500, recharge_stuck_minutes: 10,
     },
     wecom_webhook_configured: true,
@@ -84,6 +84,8 @@ describe('企业微信告警设置', () => {
     await wrapper.get('[data-test="channel-monitor-notify"]').setValue(false)
     expect((wrapper.get('[data-test="channel-fidelity-notify"]').element as HTMLInputElement).checked).toBe(true)
     await wrapper.get('[data-test="channel-fidelity-notify"]').setValue(false)
+    expect((wrapper.get('[data-test="channel-incident-notify"]').element as HTMLInputElement).checked).toBe(true)
+    await wrapper.get('[data-test="channel-incident-notify"]').setValue(false)
     expect((wrapper.get('[data-test="recharge-notify"]').element as HTMLInputElement).checked).toBe(true)
     await wrapper.get('[data-test="recharge_expired_notify_cny"]').setValue('1000')
     await wrapper.get('[data-test="recharge_stuck_minutes"]').setValue('15')
@@ -97,6 +99,7 @@ describe('企业微信告警设置', () => {
     expect(patch.channel_recharge_notify).toBe(false)
     expect(patch.channel_monitor_notify).toBe(false)
     expect(patch.channel_fidelity_notify).toBe(false)
+    expect(patch.channel_incident_notify).toBe(false)
     expect(patch.recharge_notify).toBe(true)
     expect(patch.recharge_expired_notify_cny).toBe(1000)
     expect(patch.recharge_stuck_minutes).toBe(15)
