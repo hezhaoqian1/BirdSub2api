@@ -31,7 +31,12 @@ function statusView(): ChannelFidelityStatusView {
       gemini_models: ['gemini-3.8-flash', 'gemini-4-argon'], gemini_account_ids: [], gemini_signature_prefix: 'AY',
       gemini_passive_enabled: true, gemini_passive_window_minutes: 10, gemini_passive_min_responses: 20,
       gemini_passive_threshold_percent: 5, gemini_auto_pause: true,
+      thinking_off_enabled: true, thinking_off_window_minutes: 10, thinking_off_threshold_percent: 5,
     },
+    thinking_off: [
+      { account_id: 135, account_name: 'relay A', model: 'deepseek-v4.1-flash', user_id: 21, user_email: 'a@example.com', responses: 2000, leaked: 0, alerting: true },
+      { account_id: 135, account_name: 'relay A', model: 'deepseek-v4.1-flash', user_id: 22, user_email: '', responses: 40, leaked: 10, alerting: true },
+    ],
     notify_enabled: true,
     running: false,
     last_sweep_at: '2026-11-01T02:00:00Z',
@@ -139,6 +144,36 @@ describe('保真体检面板', () => {
     expect(passive.text()).toContain('412 条 · 非 Vertex 96')
     expect(passive.find('span.text-red-500').exists()).toBe(true)
     expect(row.text()).toContain('真实流量混用')
+  })
+
+  it('展示客户关思考真实请求，并能保存告警设置', async () => {
+    mocks.updateConfig.mockImplementation(async (cfg: Record<string, unknown>) => cfg)
+    const wrapper = mount(ChannelFidelityPanel)
+    await flushPromises()
+    const clean = wrapper.get('[data-test="fidelity-thinking-off-135-21"]')
+    expect(clean.text()).toContain('a@example.com')
+    expect(clean.text()).toContain('0.0%')
+    expect(clean.find('.text-red-500').exists()).toBe(false)
+    const leaking = wrapper.get('[data-test="fidelity-thinking-off-135-22"]')
+    expect(leaking.text()).toContain('25.0%')
+    expect(leaking.find('.text-red-500').exists()).toBe(true)
+
+    await wrapper.get('[data-test="fidelity-thinking-off-enabled"]').setValue(false)
+    await wrapper.get('[data-test="fidelity-thinking-off-threshold"]').setValue('8')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(mocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({
+      thinking_off_enabled: false, thinking_off_window_minutes: 10, thinking_off_threshold_percent: 8,
+    }))
+  })
+
+  it('旧后端没有关思考统计时显示空表', async () => {
+    const view = statusView()
+    delete view.thinking_off
+    mocks.getStatus.mockResolvedValue(view)
+    const wrapper = mount(ChannelFidelityPanel)
+    await flushPromises()
+    expect(wrapper.get('[data-test="fidelity-thinking-off"]').text()).toContain('近 24 小时没有客户要求关思考的请求')
   })
 
   it('保存被动检测与自动暂停设置', async () => {

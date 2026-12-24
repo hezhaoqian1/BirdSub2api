@@ -1079,6 +1079,7 @@ func ProvideSecurityAlertService(db *sql.DB, settingService *SettingService, loc
 	svc.SetUpstreamBalanceService(upstreamBalanceService)
 	svc.SetChannelFidelityProber(newChannelFidelityProber(upstreamBalanceService))
 	svc.SetGeminiFingerprintRecorder(newGeminiFingerprintRecorder(db))
+	svc.SetThinkingOffRecorder(newThinkingOffRecorder(db))
 	auditLogService.SetObserver(svc)
 	svc.Start()
 	return svc

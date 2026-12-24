@@ -426,6 +426,8 @@ type SecurityAlertService struct {
 
 	// geminiFP Gemini VT 被动检测记录器（每个实例都写，见 gemini_vt_fingerprint.go）。
 	geminiFP *geminiFingerprintRecorder
+	// thinkingOff DeepSeek 关思考被动检测记录器（每个实例都写，见 deepseek_thinking_leak.go）。
+	thinkingOff *thinkingOffRecorder
 }
 
 // SetUpstreamBalanceService 注入上游余额查询，用于渠道余额告警；未注入时只做消费与报错告警。
@@ -470,6 +472,13 @@ func (s *SecurityAlertService) Start() {
 		go func() {
 			defer s.wg.Done()
 			s.geminiFP.run(s.stopCh)
+		}()
+	}
+	if s.thinkingOff != nil {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.thinkingOff.run(s.stopCh)
 		}()
 	}
 }
