@@ -1,6 +1,0 @@
-# 成片下载域名。放到 /etc/caddy/，在 Caddyfile 顶层 import。
-dl.example.com {
-	reverse_proxy 127.0.0.1:18090 {
-		flush_interval -1
-	}
-}
