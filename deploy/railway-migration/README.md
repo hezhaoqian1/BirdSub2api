@@ -184,7 +184,7 @@ python -X utf8 scripts/30_cleanup.py
 - `*.up.railway.app`：旧服务删掉后约 3 秒新账号就能认领（`serviceDomainUpdate` 改名），客户端地址不变
 - 仅历史流程（现有香港入口不需要此步）：Railway 直绑的自定义域名（Cloudflare 橙色云朵代理）：CNAME 不改也能用，但 Railway 要重新验证归属，`_railway-verify` 的 **TXT 值每个新项目都不同**，而且只有在新项目创建域名那一刻才生成。TXT 生效后 Railway 约 3 分钟验证完。旧的 TXT 可以留着。
 
-**静态出口 IP**：新加坡是共享 IP 池，10-29 新旧完全一致。每次用 `20_verify.py` 核对，变了就要通知上游改白名单。
+**静态出口 IP**：新加坡是共享 IP 池，10-29 新旧完全一致。每次用 `20_verify.py` 核对，变了就要通知上游改白名单。每次部署还会在池内重新分配，分到丢包的 IP 会让所有模型一起变慢，部署后按 [出口 IP 检查](../../docs/railway-egress-ip-check.md) 查一遍。
 
 **应用启动**：改配置提交会触发一次构建，但全部命中缓存（网关约 36 秒）。`deploymentRedeploy(usePreviousImageTag)` 沿用旧部署的**配置快照**，不能用来改启动命令。
 
@@ -215,7 +215,7 @@ python -X utf8 scripts/30_cleanup.py
 - [ ] 副本：网关 2 个 RUNNING，其余各 1 个
 - [ ] 配置对比无意外差异（资源上限、启动命令、健康检查、优雅下线时间、区域、变量名集合、卷大小）
 - [ ] Postgres 非默认参数一致；MySQL `max_connections` 等持久化参数一致；Redis 参数一致
-- [ ] 静态出口 IP 和旧的一致
+- [ ] 静态出口 IP 和旧的一致，每台副本的重传率正常（见 [出口 IP 检查](../../docs/railway-egress-ip-check.md)）
 - [ ] 网关按分组测模型：每个活跃分组的主力模型都 200，测试请求有记账（10-29：17 组 16 组正常，剩下 1 组的 404 是某个上游账号不支持该模型，跟迁移无关）
 - [ ] 网关近 15 分钟 5xx 没有异常升高，`usage_logs` 持续写入
 - [ ] coincoin 后台概览能加载（`/admin/metrics/summary` 200），数据库没有长时间等锁的连接
