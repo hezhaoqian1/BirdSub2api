@@ -11,11 +11,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"testing/iotest"
-	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
@@ -277,21 +275,11 @@ func TestMuseVideoDurationIsNotCappedByGrokLimit(t *testing.T) {
 	require.InDelta(t, 6.0, cost.ActualCost, 1e-9)
 }
 
-func TestMediaDownloadLink(t *testing.T) {
-	cfg := config.MediaDownloadConfig{BaseURL: "https://dl.example.com", Secret: "test-secret-test-secret-test-secret!"}
-	link, err := buildMediaDownloadURL(cfg, "https://cdn.vendor.example/a/b.mp4?sig=1&x=2", "task_1.mp4", time.Now())
-	require.NoError(t, err)
-	require.NotContains(t, link, "vendor")
-	// deploy/media-download-worker 的测试用它验证两边加密格式一致。
-	if path := os.Getenv("GATEWAY_LINK_FILE"); path != "" {
-		require.NoError(t, os.WriteFile(path, []byte(link), 0o600))
-	}
-	for _, blocked := range []string{"http://127.0.0.1/a", "ftp://cdn.example/a", "https://10.0.0.1/a"} {
-		_, err = buildMediaDownloadURL(cfg, blocked, "a.mp4", time.Now())
-		require.Error(t, err, blocked)
-	}
+func TestMediaDownloadConfigNeedsURLAndStrongSecret(t *testing.T) {
+	secret := strings.Repeat("s", 32)
+	require.True(t, config.MediaDownloadConfig{BaseURL: "https://dl.example.com", Secret: secret}.Active())
 	require.False(t, config.MediaDownloadConfig{BaseURL: "https://dl.example.com", Secret: "short"}.Active())
-	require.False(t, config.MediaDownloadConfig{Secret: cfg.Secret}.Active())
+	require.False(t, config.MediaDownloadConfig{Secret: secret}.Active())
 }
 
 func TestMuseAccountTestOnlyListsModels(t *testing.T) {

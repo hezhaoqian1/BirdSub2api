@@ -1049,7 +1049,7 @@ type ConcurrencyConfig struct {
 	PingInterval int `mapstructure:"ping_interval"`
 }
 
-// MediaDownloadConfig 配置独立下载域名（deploy/media-download-worker）。
+// MediaDownloadConfig 配置独立下载域名（deploy/media-download）。
 // 网关把上游链接加密后放进下载链接，文件由该域名直接传给客户，不占网关带宽。
 type MediaDownloadConfig struct {
 	// BaseURL: 下载域名，如 https://dl.example.com

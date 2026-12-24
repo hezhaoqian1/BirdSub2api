@@ -1,0 +1,21 @@
+[Unit]
+Description=Media download service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/media-download
+EnvironmentFile=/etc/media-download.env
+DynamicUser=yes
+Restart=always
+RestartSec=2
+MemoryMax=512M
+LimitNOFILE=8192
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target
