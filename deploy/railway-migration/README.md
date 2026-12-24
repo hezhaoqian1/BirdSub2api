@@ -41,6 +41,7 @@
 | Postgres | 网关主库（12 月备份约 209 GiB，卷 500 GB） | **物理流复制**，切换时提升 | 内网 | 不变 |
 | Redis | 网关缓存/并发槽 | 停写后通过 SSH 传输 RDB 快照 | 内网 | 不变 |
 | caddy-long | 长任务入口（`deploy/railway-long-entry`，`railway up` 上传） | 证书自动重签 | api.birdbirdapi.com:30373 | 仅香港机到 Railway 的目标域名和端口可能变化 |
+| media-download | 成片下载（`deploy/media-download`，`railway up` 上传，1 副本） | 无状态 | dl.birdbirdapi.com | 脚本暂不处理：按 [`deploy/media-download`](../media-download/README.md) 手动重建、上传，再把域名的 CNAME 和 TXT 改到新服务 |
 | coincoin-proxy | coincoin 主站（GitHub `hezhaoqian1/coincoin-proxy` master） | 无状态 | clawfather.up.railway.app、birdapi.ai 系列 | 保留香港 Caddy 配置 |
 | 中转站MySQL | coincoin 库（卷 50 GB） | 预拷贝 + 切换时补增量 | 内网 | 不变 |
 | 中转站Redis | coincoin 缓存（几十个临时键） | 不迁，新库从空开始 | 内网 | 不变 |

@@ -101,12 +101,12 @@ curl "$BASE_URL/images/generations" \
 
 **扣费**：视频完成后按提交的秒数扣一次。网关会在后台盯着任务，客户不来查询也会扣；任务没结束前，这笔钱会从可用余额里先占住。网关重启会让后台盯任务中断，之后由客户查询或下载时补扣。
 
-**下载不走网关**：视频大，经网关转发会挤占其他接口的带宽，正式对外前应部署 [`deploy/media-download-worker`](../deploy/media-download-worker/README.md)，再配置：
+**下载不走网关**：视频大，经网关转发会挤占其他接口的带宽，正式对外前应部署下载程序 [`deploy/media-download`](../deploy/media-download/README.md)，再配置：
 
 | 环境变量 | 说明 |
 |---|---|
 | `GATEWAY_MEDIA_DOWNLOAD_BASE_URL` | 下载域名，如 `https://dl.example.com` |
-| `GATEWAY_MEDIA_DOWNLOAD_SECRET` | 至少 32 位的随机密钥，和 Worker 里的一致 |
+| `GATEWAY_MEDIA_DOWNLOAD_SECRET` | 至少 32 位的随机密钥，和下载程序里的一致 |
 | `GATEWAY_MEDIA_DOWNLOAD_LINK_TTL_HOURS` | 链接有效小时数 |
 
 没配置时，视频经网关下载；图片链接会原样返回上游地址，客户能看到上游域名。
