@@ -2706,6 +2706,34 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     ).toBe('false')
     wrapper.unmount()
   })
+  it('loads and saves the DeepSeek thinking-off rewrite switch without dropping other extra fields', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 22,
+      name: 'DeepSeek relay',
+      platform: 'deepseek',
+      credentials: { api_key: 'sk-test', base_url: 'https://relay.example' },
+      extra: { deepseek_thinking_off_via_effort: true, openai_responses_mode: 'force_responses' }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const toggle = wrapper.get('[data-testid="deepseek-thinking-off-via-effort-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      deepseek_thinking_off_via_effort: true,
+      openai_responses_mode: 'force_responses'
+    })
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('deepseek_thinking_off_via_effort')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_responses_mode).toBe('force_responses')
+    wrapper.unmount()
+  })
+
   it('loads and saves the per-account signature rectifier override for Anthropic API key accounts', async () => {
     const account = {
       ...buildAccount(),

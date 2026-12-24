@@ -378,6 +378,12 @@ func TestFidelityProbeSendsAccountCredentialsToChatCompletions(t *testing.T) {
 	require.Equal(t, 200, *res.HTTPStatus)
 	require.NotNil(t, res.LatencyMs)
 
+	target.Account.Extra = map[string]any{deepSeekThinkingOffViaEffortExtraKey: true}
+	res = p.probe(context.Background(), target, fidelityIntPtr(81), 10)
+	require.Equal(t, fidelityStatusPass, res.Status, res.Message)
+	require.NotContains(t, string(stub.body), `"thinking"`)
+	require.Contains(t, string(stub.body), `"reasoning_effort":"none"`)
+
 	stub.reply = fidelityEchoReply("我先想一想")
 	res = p.probe(context.Background(), target, fidelityIntPtr(81), 10)
 	require.Equal(t, fidelityStatusFail, res.Status)
