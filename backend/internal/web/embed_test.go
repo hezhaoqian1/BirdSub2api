@@ -806,6 +806,8 @@ func TestEmbeddedFrontendBypassesBareAPIAliases(t *testing.T) {
 		"/chat/completions",
 		"/embeddings",
 		"/messages/count_tokens",
+		"/dashboard/billing/usage",
+		"/dashboard/billing/subscription",
 		"/models/gpt-5.5",
 		"/videos",
 		"/tts",
@@ -826,6 +828,7 @@ func TestEmbeddedFrontendBypassesBareAPIAliases(t *testing.T) {
 
 	for _, path := range []string{
 		"/model-plaza",
+		"/dashboard",
 		"/custom/page-1",
 		"/monitor",
 		"/setup",

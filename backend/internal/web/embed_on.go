@@ -401,6 +401,7 @@ func shouldBypassEmbeddedFrontend(path string) bool {
 		trimmed == "/chat/completions" ||
 		trimmed == "/embeddings" ||
 		trimmed == "/messages/count_tokens" ||
+		strings.HasPrefix(trimmed, "/dashboard/billing/") ||
 		trimmed == "/alpha/search" ||
 		trimmed == "/web_search" ||
 		trimmed == "/x_search" ||

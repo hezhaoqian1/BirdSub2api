@@ -182,6 +182,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		// generation consumes the key's remaining balance.
 		skipBilling := c.Request.URL.Path == "/v1/usage" ||
 			billingInfoRequest ||
+			isOpenAIBillingRead(c.Request.Method, c.Request.URL.Path) ||
 			isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) ||
 			isStagedFileDelete(c.Request.Method, c.Request.URL.Path)
 
@@ -370,6 +371,19 @@ func isAsyncImageTaskRead(method, path string) bool {
 		return false
 	}
 	return strings.HasPrefix(path, "/v1/images/tasks/") || strings.HasPrefix(path, "/images/tasks/")
+}
+
+// isOpenAIBillingRead matches the OpenAI-compatible balance endpoints. Like
+// /v1/usage they must answer for keys that ran out of balance or quota.
+func isOpenAIBillingRead(method, path string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	switch strings.TrimPrefix(path, "/v1") {
+	case "/dashboard/billing/usage", "/dashboard/billing/subscription":
+		return true
+	}
+	return false
 }
 
 func isStagedFileDelete(method, path string) bool {
