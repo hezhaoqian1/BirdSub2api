@@ -48,6 +48,22 @@ class Host(unittest.TestCase):
             self.assertFalse(self.tick(i * 3600, i * 3 * m.GIB))
         self.assertIn("趋势", self.tick(26 * 3600, 78 * m.GIB)[0])
 
+    @patch.object(m, "PEAK", 200.0)
+    def test_peak_follows_plan(self):
+        for i in range(12):  # 100 Mbps is quiet on a 200 Mbps plan
+            self.assertFalse(self.tick(i * 60, 750_000_000 * i))
+        base = 750_000_000 * 11
+        alerts = [self.tick((11 + i) * 60, base + 1_200_000_000 * i) for i in range(1, 8)]
+        self.assertEqual([i for i, a in enumerate(alerts, 1) if a], [6])
+        self.assertIn("/ 200 Mbps", alerts[5][0])
+
+    @patch.object(m, "QUOTA", 0.0)
+    def test_unlimited_plan_has_no_traffic_alerts(self):
+        for i in range(30):
+            self.assertFalse(self.tick(i * 3600, i * 200 * m.GIB))
+        levels = m.public_state(self.state, NOW)["levels"]
+        self.assertEqual((levels["traffic"], levels["trend"]), (0, 0))
+
 
 class Public(unittest.TestCase):
     def test_only_levels_public(self):
@@ -82,5 +98,5 @@ class Public(unittest.TestCase):
         probe.side_effect = lambda h, p: h != m.LONG
         with self.assertRaises(SystemExit):
             m.external()
-        self.assertEqual(probe.call_count, 6)
+        self.assertEqual(probe.call_count, 7)
         sleep.assert_called_once_with(30)

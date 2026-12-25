@@ -26,6 +26,7 @@ func TestHKProbe(t *testing.T) {
 	})}
 	probe := func(target string) bool { return hkProbe(t.Context(), client, target, now).ok }
 	require.True(t, probe(hkLong+"/health"))
+	require.True(t, probe(hkLong443+"/health"))
 	require.False(t, probe(hkSites[0]+"/health"))
 	body = `{"status":"ok","service":"coincoin-proxy"}`
 	require.True(t, probe(hkSites[0]+"/health"))
