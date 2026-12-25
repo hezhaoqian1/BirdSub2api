@@ -217,6 +217,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	upstreamBody = clampModelMaxOutputTokens(upstreamBody, chatOutputLimitKeys, upstreamModel, billingModel, originalModel)
 	upstreamBody = normalizeDeepSeekChatMaxTokens(account, upstreamBody)
 	upstreamBody = rewriteDeepSeekChatDisabledThinking(account, upstreamBody)
+	thinkingOffObs := beginThinkingOffObservation(c, account, upstreamBody)
 
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
 		zap.Int64("account_id", account.ID),
@@ -308,6 +309,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	} else {
 		result, forwardErr = s.bufferRawChatCompletions(c, resp, account, originalModel, billingModel, upstreamModel, reasoningEffort, serviceTier, startTime)
 	}
+	finishThinkingOffObservation(ctx, thinkingOffObs, account.ID, upstreamModel)
 	if result != nil {
 		if clientStream {
 			reason := "stream_ended_without_usage"
@@ -406,6 +408,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// openEventLines 暂存尚未到 SSE 事件边界（空行）的行，见扫描循环。
 	openEventLines := make([]string, 0, 4)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
+	thinkingOffObs := thinkingOffObserverFromContext(c)
 	var terminal openAIRawStreamTerminalState
 	outputMeter := &streamOutputTextMeter{}
 
@@ -449,6 +452,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), requestID)
+				thinkingOffObs.observe(trimmedPayload)
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
@@ -748,6 +752,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 	MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, requestID)
+	if obs := thinkingOffObserverFromContext(c); obs != nil {
+		obs.observe(string(respBody))
+	}
 
 	var usage OpenAIUsage
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {

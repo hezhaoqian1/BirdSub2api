@@ -75,6 +75,12 @@ type ChannelFidelityConfig struct {
 	GeminiPassiveThresholdPercent int `json:"gemini_passive_threshold_percent"`
 	// GeminiAutoPause 确认混用后自动暂停该账号调度（主动体检复测确认、被动检测超阈值都适用）。
 	GeminiAutoPause bool `json:"gemini_auto_pause"`
+	// ThinkingOffEnabled 关思考被动检测：客户要求关思考的真实 DeepSeek 请求里，上游照样思考达到阈值就告警。
+	ThinkingOffEnabled bool `json:"thinking_off_enabled"`
+	// ThinkingOffWindowMinutes 关思考被动检测看最近多少分钟。
+	ThinkingOffWindowMinutes int `json:"thinking_off_window_minutes"`
+	// ThinkingOffThresholdPercent 照样思考的占比达到多少（%）告警（同时至少 3 条）。
+	ThinkingOffThresholdPercent int `json:"thinking_off_threshold_percent"`
 }
 
 // DefaultChannelFidelityConfig 默认配置：默认关闭；DeepSeek flash 与 pro、Gemini VT 的 3.8-flash 与 4-argon 各测一次。
@@ -94,6 +100,10 @@ func DefaultChannelFidelityConfig() ChannelFidelityConfig {
 		GeminiPassiveMinResponses:     20,
 		GeminiPassiveThresholdPercent: 5,
 		GeminiAutoPause:               true,
+
+		ThinkingOffEnabled:          true,
+		ThinkingOffWindowMinutes:    thinkingOffDefaultWindowMinutes,
+		ThinkingOffThresholdPercent: thinkingOffDefaultThreshold,
 	}
 }
 
@@ -172,6 +182,12 @@ func (c ChannelFidelityConfig) Validate() error {
 	}
 	if c.GeminiPassiveThresholdPercent < 1 || c.GeminiPassiveThresholdPercent > 100 {
 		return errors.New("gemini_passive_threshold_percent must be between 1 and 100")
+	}
+	if c.ThinkingOffWindowMinutes < 5 || c.ThinkingOffWindowMinutes > 120 {
+		return errors.New("thinking_off_window_minutes must be between 5 and 120")
+	}
+	if c.ThinkingOffThresholdPercent < 1 || c.ThinkingOffThresholdPercent > 100 {
+		return errors.New("thinking_off_threshold_percent must be between 1 and 100")
 	}
 	return nil
 }

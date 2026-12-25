@@ -101,10 +101,61 @@
             <input v-model.number="form.gemini_passive_threshold_percent" class="input mt-2" type="number" min="1" max="100" required data-test="fidelity-passive-threshold" />
           </label>
         </div>
+        <div class="grid grid-cols-1 gap-4 rounded-xl bg-gray-50 p-4 dark:bg-dark-900 sm:grid-cols-2 xl:col-span-5 xl:grid-cols-5">
+          <label class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300 sm:col-span-2 xl:col-span-3">
+            <input v-model="form.thinking_off_enabled" type="checkbox" data-test="fidelity-thinking-off-enabled" />
+            DeepSeek 关思考真实流量告警（客户要求关思考、上游照样思考时推送，不额外发请求，不暂停账号）
+          </label>
+          <label class="fidelity-label">
+            统计窗口（分钟）
+            <input v-model.number="form.thinking_off_window_minutes" class="input mt-2" type="number" min="5" max="120" required />
+          </label>
+          <label class="fidelity-label">
+            照样思考占比阈值（%，且至少 3 条）
+            <input v-model.number="form.thinking_off_threshold_percent" class="input mt-2" type="number" min="1" max="100" required data-test="fidelity-thinking-off-threshold" />
+          </label>
+        </div>
         <div class="flex justify-end xl:col-span-5">
           <button class="btn btn-primary text-xs" :disabled="busy" data-test="fidelity-save">保存设置</button>
         </div>
       </form>
+    </section>
+
+    <section class="overflow-hidden rounded-2xl border border-gray-200/80 bg-white dark:border-dark-700 dark:bg-dark-800" data-test="fidelity-thinking-off">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 px-5 py-4 dark:border-dark-700">
+        <h2 class="text-sm font-semibold text-gray-900 dark:text-white">DeepSeek 关思考 · 客户真实请求</h2>
+        <span class="text-xs text-gray-400">近 24 小时客户要求关思考的请求，上游有没有照样思考（只统计 Chat Completions 接口）</span>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full whitespace-nowrap text-left text-xs">
+          <thead class="bg-gray-50 text-gray-500 dark:bg-dark-900/50">
+            <tr>
+              <th class="px-4 py-3 font-medium">账号</th>
+              <th class="px-4 py-3 font-medium">上游模型</th>
+              <th class="px-4 py-3 font-medium">客户</th>
+              <th class="px-4 py-3 text-right font-medium">要求关思考</th>
+              <th class="px-4 py-3 text-right font-medium">照样思考</th>
+              <th class="px-4 py-3 text-right font-medium">占比</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+            <tr v-for="item in thinkingOff" :key="`${item.account_id}-${item.model}-${item.user_id}`" :data-test="`fidelity-thinking-off-${item.account_id}-${item.user_id}`">
+              <td class="px-4 py-3 font-medium text-gray-900 dark:text-white">
+                {{ item.account_name || '已删除账号' }} <span class="text-gray-400">#{{ item.account_id }}</span>
+                <span v-if="item.alerting" class="ml-1 rounded bg-red-50 px-1.5 py-0.5 text-[10px] text-red-600 dark:bg-red-500/10">告警中</span>
+              </td>
+              <td class="px-4 py-3 text-gray-700 dark:text-gray-300">{{ item.model }}</td>
+              <td class="px-4 py-3 text-gray-700 dark:text-gray-300">{{ item.user_email || '–' }} <span class="text-gray-400">#{{ item.user_id }}</span></td>
+              <td class="px-4 py-3 text-right font-mono text-gray-700 dark:text-gray-300">{{ item.responses }}</td>
+              <td class="px-4 py-3 text-right font-mono" :class="item.leaked > 0 ? 'font-semibold text-red-500' : 'text-emerald-600'">{{ item.leaked }}</td>
+              <td class="px-4 py-3 text-right font-mono" :class="item.leaked > 0 ? 'text-red-500' : 'text-gray-500'">{{ leakPercent(item) }}</td>
+            </tr>
+            <tr v-if="!thinkingOff.length">
+              <td colspan="6" class="px-5 py-8 text-center text-gray-400">{{ busy && !status ? '加载中…' : '近 24 小时没有客户要求关思考的请求' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section
@@ -249,6 +300,7 @@ import {
   type FidelityCheckState,
   type FidelityProbeKind,
   type FidelityStatus,
+  type ThinkingOffUsage,
 } from '@/api/admin/channelFidelity'
 
 type CheckKey =
@@ -285,6 +337,7 @@ const geminiModelsText = ref('')
 const geminiAccountIdsText = ref('')
 
 const rows = computed(() => status.value?.rows ?? [])
+const thinkingOff = computed(() => status.value?.thinking_off ?? [])
 function rowKind(row: ChannelFidelityRow): FidelityProbeKind {
   return row.kind === 'gemini_vt' ? 'gemini_vt' : 'deepseek'
 }
@@ -308,6 +361,9 @@ const summary = computed(() => {
   ]
 })
 
+function leakPercent(item: ThinkingOffUsage) {
+  return item.responses > 0 ? `${((item.leaked * 100) / item.responses).toFixed(1)}%` : '–'
+}
 function rowKey(row: ChannelFidelityRow) {
   return `${row.account_id}-${row.upstream_model}`
 }
@@ -397,6 +453,9 @@ function applyForm(cfg: ChannelFidelityConfig) {
     gemini_passive_min_responses: cfg.gemini_passive_min_responses || 20,
     gemini_passive_threshold_percent: cfg.gemini_passive_threshold_percent || 5,
     gemini_auto_pause: cfg.gemini_auto_pause ?? true,
+    thinking_off_enabled: cfg.thinking_off_enabled ?? true,
+    thinking_off_window_minutes: cfg.thinking_off_window_minutes || 10,
+    thinking_off_threshold_percent: cfg.thinking_off_threshold_percent || 5,
   }
   modelsText.value = cfg.models.join(', ')
   geminiModelsText.value = geminiModels.join(', ')

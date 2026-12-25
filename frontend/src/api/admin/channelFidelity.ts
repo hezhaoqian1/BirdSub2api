@@ -27,6 +27,24 @@ export interface ChannelFidelityConfig {
   gemini_passive_threshold_percent: number
   /** 确认混用后自动暂停该账号调度。 */
   gemini_auto_pause: boolean
+  /** 关思考被动检测：客户要求关思考的真实 DeepSeek 请求，上游照样思考就告警。 */
+  thinking_off_enabled: boolean
+  thinking_off_window_minutes: number
+  /** 照样思考的占比阈值（%，且至少 3 条）。 */
+  thinking_off_threshold_percent: number
+}
+
+/** 近 24 小时一个（账号，上游模型，客户）要求关思考的真实请求。 */
+export interface ThinkingOffUsage {
+  account_id: number
+  account_name: string
+  model: string
+  user_id: number
+  user_email: string
+  responses: number
+  /** 其中上游照样思考的条数。 */
+  leaked: number
+  alerting: boolean
 }
 
 /** 被动检测：窗口内真实流量的回复指纹。 */
@@ -100,6 +118,7 @@ export interface ChannelFidelityStatusView {
   running: boolean
   last_sweep_at: string | null
   rows: ChannelFidelityRow[]
+  thinking_off?: ThinkingOffUsage[]
 }
 
 const base = '/admin/security-alerts/fidelity'

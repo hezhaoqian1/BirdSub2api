@@ -615,6 +615,8 @@ type ChannelFidelityStatus struct {
 	Running       bool                  `json:"running"`
 	LastSweepAt   *time.Time            `json:"last_sweep_at"`
 	Rows          []ChannelFidelityRow  `json:"rows"`
+	// ThinkingOff 近 24 小时客户要求关思考的真实 DeepSeek 请求（按账号、上游模型、用户）。
+	ThinkingOff []ThinkingOffUsage `json:"thinking_off"`
 }
 
 // GetFidelityStatus 汇总所有体检目标的最新结果与近 24 小时历史。
@@ -629,6 +631,7 @@ func (s *SecurityAlertService) GetFidelityStatus(ctx context.Context) (ChannelFi
 		NotifyEnabled: s.fidelityNotifyEnabled(ctx),
 		Running:       s.fidelitySweepInProgress.Load(),
 		Rows:          []ChannelFidelityRow{},
+		ThinkingOff:   s.loadThinkingOffUsage(ctx),
 	}
 	var lastSweep sql.NullTime
 	if err := s.db.QueryRowContext(ctx, `SELECT updated_at FROM security_alert_state WHERE subject = $1`,
