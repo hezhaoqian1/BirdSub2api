@@ -217,6 +217,8 @@ func RegisterGatewayRoutes(
 	gateway.Use(endpointNorm)
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	gateway.GET("/dashboard/billing/usage", h.Gateway.OpenAIBillingUsage)
+	gateway.GET("/dashboard/billing/subscription", h.Gateway.OpenAIBillingSubscription)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(rejectConflictingFields)
 	gateway.Use(compositeTarget)
@@ -405,6 +407,11 @@ func RegisterGatewayRoutes(
 	rootRoute(http.MethodGet, "/models", bodyLimit, modelsHandler)
 	rootRoute(http.MethodGet, "/models/:model", bodyLimit, h.Gateway.Models)
 	rootRoute(http.MethodPost, "/messages/count_tokens", bodyLimit, countTokensHandler)
+	// Balance clients use the bare path when their base URL has no /v1. Same chain
+	// as /v1: right after authentication, no model or platform admission.
+	openAIBilling := r.Group("/dashboard/billing", bodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth))
+	openAIBilling.GET("/usage", h.Gateway.OpenAIBillingUsage)
+	openAIBilling.GET("/subscription", h.Gateway.OpenAIBillingSubscription)
 	codexDirect := r.Group("/backend-api/codex")
 	codexDirect.Use(groupBodyLimit, clientRequestID, opsErrorLogger, endpointNorm, gin.HandlerFunc(apiKeyAuth), groupModelAllowlist, rejectConflictingFields, compositeTarget, requireGroupAnthropic)
 	{
