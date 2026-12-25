@@ -190,6 +190,7 @@ docs/                   专题文档
 | Claude 缓存和签名处理 | [自动缓存断点与签名整流](docs/claude-cache-and-signature-rectifier.md) |
 | 首字慢、自动换号 | [首字超时与换号](docs/ttft-chat-completions-first-output-timeout.md) |
 | Muse 视频 | [客户调用说明](docs/muse-media-api.md)、[站点配置](docs/muse-media-admin.md)、[下载服务](deploy/media-download/README.md) |
+| 渠道出错或变慢，优先级怎么调 | [渠道故障诊断推送](docs/channel-incident-alerts.md) |
 | 企业微信告警 | [告警说明](docs/wecom-alerts.md) |
 | 用量统计变慢 | [小时汇总](docs/admin-usage-rollup.md) |
 | 每月迁移 Railway | [迁移手册](deploy/railway-migration/README.md) |

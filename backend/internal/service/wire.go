@@ -1077,7 +1077,9 @@ func ProvideSecurityAlertService(db *sql.DB, settingService *SettingService, loc
 	// Fork：无价模型（能服务但查不到价格）的拦截/放行事件推到企业微信。
 	billingCacheService.SetUnpricedModelNotifier(svc)
 	svc.SetUpstreamBalanceService(upstreamBalanceService)
-	svc.SetChannelFidelityProber(newChannelFidelityProber(upstreamBalanceService))
+	fidelityProber := newChannelFidelityProber(upstreamBalanceService)
+	svc.SetChannelFidelityProber(fidelityProber)
+	svc.SetIncidentProber(newIncidentProber(fidelityProber))
 	svc.SetGeminiFingerprintRecorder(newGeminiFingerprintRecorder(db))
 	auditLogService.SetObserver(svc)
 	svc.Start()

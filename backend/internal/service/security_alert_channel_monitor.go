@@ -63,6 +63,9 @@ func (n *channelMonitorWeComNotifier) NotifyFailure(ctx context.Context, alert c
 	if checkedAt.IsZero() {
 		checkedAt = s.now()
 	}
+	if n.leaveToRealTraffic(ctx, alert.MonitorID, alert.Model, checkedAt) {
+		return false, nil // 没有落定：下次检测还不正常时会再判断一次
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -120,6 +123,60 @@ func (n *channelMonitorWeComNotifier) NotifyFailure(ctx context.Context, alert c
 		return false, err
 	}
 	return true, nil
+}
+
+const (
+	// 探测单次抖动很常见：线上回放里九成探测告警 5 分钟内自己恢复。
+	channelMonitorSustainedFor    = 5 * time.Minute
+	channelMonitorTrafficWindow   = 10 * time.Minute
+	channelMonitorTrafficRequests = 5
+)
+
+// leaveToRealTraffic 打开「渠道故障诊断」后，探测只负责真实请求看不到的地方：监控的分组最近有
+// 真实流量时不推（由诊断按真实请求判断、推送），没有流量或监控外部地址时，连续异常满 5 分钟才推。
+// 查询失败时照常推送，宁可多推也不漏。
+func (n *channelMonitorWeComNotifier) leaveToRealTraffic(ctx context.Context, monitorID int64, model string, checkedAt time.Time) bool {
+	if n.monitors == nil || !n.alerts.channelIncidentEnabled(ctx) {
+		return false
+	}
+	monitor, err := n.monitors.Get(ctx, monitorID)
+	if err != nil || monitor == nil || defaultCheckMode(monitor.CheckMode) == MonitorCheckModeQuota {
+		return false
+	}
+	// 两个实例轮流检测，各自只看到一部分结果，所以「连续异常多久」以库里的检测历史为准。
+	var since sql.NullTime
+	if err := n.alerts.db.QueryRowContext(ctx, `WITH h AS (
+  SELECT status, checked_at FROM channel_monitor_histories WHERE monitor_id = $1 AND model = $2 AND checked_at > $3)
+ SELECT MIN(checked_at) FROM h
+ WHERE checked_at > COALESCE((SELECT MAX(checked_at) FROM h WHERE status = 'operational'), '-infinity'::timestamptz)`,
+		monitorID, model, checkedAt.Add(-time.Hour)).Scan(&since); err != nil {
+		slog.Warn("[SecurityAlert] channel monitor history query failed", "monitor_id", monitorID, "error", err)
+		return false
+	}
+	if !since.Valid || checkedAt.Sub(since.Time) < channelMonitorSustainedFor {
+		return true
+	}
+	key, found, err := n.lookupChannelMonitorAPIKey(ctx, monitor.APIKey)
+	if err != nil || !found || key.groupID == 0 {
+		return false
+	}
+	var requests int
+	if err := n.alerts.db.QueryRowContext(ctx, `SELECT
+ (SELECT COUNT(*) FROM usage_logs WHERE created_at >= $1 AND group_id = $2 AND api_key_id <> $3)
+ + (SELECT COUNT(*) FROM ops_error_logs WHERE created_at >= $1 AND group_id = $2 AND api_key_id <> $3 AND upstream_errors IS NOT NULL)`,
+		checkedAt.Add(-channelMonitorTrafficWindow), key.groupID, key.id).Scan(&requests); err != nil {
+		slog.Warn("[SecurityAlert] channel monitor traffic query failed", "monitor_id", monitorID, "error", err)
+		return false
+	}
+	return requests >= channelMonitorTrafficRequests
+}
+
+// channelIncidentEnabled 渠道故障诊断是否在工作（关掉时监控恢复原来的推送方式）。
+func (s *SecurityAlertService) channelIncidentEnabled(ctx context.Context) bool {
+	s.refreshConfig(ctx, false)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.Enabled && s.cfg.ChannelIncidentNotify && s.incidentProber != nil
 }
 
 // NotifyRecovery 删掉这轮故障的告警记录并推送恢复；没有记录（未告警或其他实例已推送恢复）时什么都不做。
