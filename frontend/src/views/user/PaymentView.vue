@@ -116,6 +116,15 @@
             </button>
             </template>
           </template>
+          <!-- USDT Tab: a fixed personal deposit address, credited by whatever arrives -->
+          <template v-else-if="activeTab === 'usdt' && cryptoInfo">
+            <CryptoDepositPanel
+              :info="cryptoInfo"
+              :username="user?.username || ''"
+              :balance="user?.balance ?? 0"
+              @credited="onCryptoDepositCredited"
+            />
+          </template>
           <!-- Subscribe Tab -->
           <template v-else-if="activeTab === 'subscription'">
             <!-- Subscription confirm (inline, replaces plan list) -->
@@ -314,6 +323,8 @@ import {
 import { platformAccentBarClass, platformBadgeLightClass, platformBadgeClass, platformTextClass, platformLabel } from '@/utils/platformColors'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
+import CryptoDepositPanel from '@/components/payment/CryptoDepositPanel.vue'
+import { cryptoDepositAPI, type CryptoDepositInfo } from '@/api/cryptoDeposit'
 import Icon from '@/components/icons/Icon.vue'
 import { DEFAULT_PAYMENT_CURRENCY, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { planValiditySuffix as validitySuffixOf } from '@/components/payment/validity'
@@ -350,7 +361,7 @@ const loading = ref(true)
 const submitting = ref(false)
 const errorMessage = ref('')
 const errorHintMessage = ref('')
-const activeTab = ref<'recharge' | 'subscription'>('recharge')
+const activeTab = ref<'recharge' | 'subscription' | 'usdt'>('recharge')
 const amount = ref<number | null>(null)
 const selectedMethod = ref('')
 const selectedPlan = ref<SubscriptionPlan | null>(null)
@@ -549,12 +560,40 @@ const renderedBonusNotice = computed(() => {
 // 不再渲染「订阅」tab，只剩单个 tab 时顶部切换器也随之隐藏。
 const subscriptionEnabled = computed(() => resolveFeatureFlag(appStore.cachedPublicSettings, FeatureFlags.subscription))
 
+// 链上 USDT 充值：每人一个固定地址，到多少算多少，不走下单流程。未配置或已关闭时不出现这个 tab；
+// 合约自检未通过（维护中）时仍然出现，面板里只显示维护提示和历史记录。
+const cryptoInfo = ref<CryptoDepositInfo | null>(null)
+const cryptoTabVisible = computed(() => {
+  const info = cryptoInfo.value
+  if (!info || checkout.value.balance_disabled) return false
+  return info.available || info.reason === 'unverified'
+})
+
 const tabs = computed(() => {
-  const result: { key: 'recharge' | 'subscription'; label: string }[] = []
+  const result: { key: 'recharge' | 'subscription' | 'usdt'; label: string }[] = []
   if (!checkout.value.balance_disabled) result.push({ key: 'recharge', label: t('payment.tabTopUp') })
+  if (cryptoTabVisible.value) result.push({ key: 'usdt', label: t('cryptoDeposit.tab') })
   if (subscriptionEnabled.value) result.push({ key: 'subscription', label: t('payment.tabSubscribe') })
   return result
 })
+
+function onCryptoDepositCredited() {
+  authStore.refreshUser().catch(() => {})
+}
+
+async function loadCryptoDepositInfo() {
+  try {
+    const res = await cryptoDepositAPI.getInfo()
+    cryptoInfo.value = res.data
+  } catch {
+    cryptoInfo.value = null
+    return
+  }
+  // ?tab=usdt 直达；用户已经在付款或已经自己切了 tab 时不打断。
+  if (route.query.tab === 'usdt' && cryptoTabVisible.value && paymentPhase.value === 'select' && activeTab.value === 'recharge') {
+    activeTab.value = 'usdt'
+  }
+}
 
 // tab 列表随 checkout（balance_disabled）与订阅开关变化。当前 tab 不在列表里时收敛到第一个可用 tab，
 // 两个方向都覆盖：关闭订阅 → 回到充值；仅订阅站点重新打开订阅 → 进入订阅。列表为空时模板展示不可用提示。
@@ -1163,6 +1202,8 @@ async function resumeWechatPaymentFromQuery() {
 }
 
 onMounted(async () => {
+  // 不阻塞页面：这个请求慢或失败，只是 USDT tab 晚出现或不出现，其它支付方式照常可用。
+  void loadCryptoDepositInfo()
   try {
     const res = await paymentAPI.getCheckoutInfo()
     checkout.value = res.data

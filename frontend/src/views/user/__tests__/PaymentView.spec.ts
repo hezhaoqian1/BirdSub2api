@@ -25,6 +25,8 @@ const showInfo = vi.hoisted(() => vi.fn())
 const showWarning = vi.hoisted(() => vi.fn())
 const getCheckoutInfo = vi.hoisted(() => vi.fn())
 const bridgeInvoke = vi.hoisted(() => vi.fn())
+// On-chain USDT deposits are off unless a test turns them on.
+const getCryptoDepositInfo = vi.hoisted(() => vi.fn().mockRejectedValue(new Error('usdt deposits are off')))
 const translate = vi.hoisted(() => vi.fn((key: string) => key))
 // Public settings live in a reactive holder so tests can flip feature flags after mount
 // and exercise the watchers that react to them.
@@ -99,6 +101,12 @@ vi.mock('@/stores', async () => {
 vi.mock('@/api/payment', () => ({
   paymentAPI: {
     getCheckoutInfo,
+  },
+}))
+
+vi.mock('@/api/cryptoDeposit', () => ({
+  cryptoDepositAPI: {
+    getInfo: getCryptoDepositInfo,
   },
 }))
 
@@ -884,6 +892,101 @@ describe('PaymentView subscription feature flag', () => {
     expect(wrapper.text()).not.toContain('payment.billingUnavailable')
     expect(wrapper.text()).not.toContain('payment.rechargeAccount')
     expect(wrapper.findAllComponents(SubscriptionPlanCard).length).toBeGreaterThan(0)
+    wrapper.unmount()
+  })
+})
+
+describe('PaymentView USDT deposit tab', () => {
+  const usdtInfo = {
+    available: true,
+    credit_rate: '6.65',
+    min_deposit: '1',
+    address: '',
+    networks: [],
+  }
+
+  afterEach(() => {
+    getCryptoDepositInfo.mockReset().mockRejectedValue(new Error('usdt deposits are off'))
+  })
+
+  function tabLabels(wrapper: Awaited<ReturnType<typeof mountSubscriptionPlanList>>) {
+    return wrapper
+      .findAll('button')
+      .map((button) => button.text())
+      .filter((text) => text.startsWith('payment.tab') || text === 'cryptoDeposit.tab')
+  }
+
+  async function mountWithUsdt(info: unknown, query: Record<string, unknown> = {}, checkout = {}) {
+    getCryptoDepositInfo.mockReset().mockResolvedValue({ data: info })
+    const wrapper = await mountSubscriptionConfirm({ checkout })
+    wrapper.unmount()
+    // Same setup as above, but on the plain purchase page.
+    routeState.query = query
+    getCheckoutInfo.mockReset().mockResolvedValue(checkoutInfoWithPlansFixture({ checkout }))
+    const page = shallowMount(PaymentView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
+    })
+    await flushPromises()
+    await flushPromises()
+    return page
+  }
+
+  it('is absent when the feature is off', async () => {
+    const wrapper = await mountSubscriptionPlanList(1)
+    expect(tabLabels(wrapper)).toEqual(['payment.tabTopUp', 'payment.tabSubscribe'])
+    expect(wrapper.find('crypto-deposit-panel-stub').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('sits between top-up and subscribe, and opens the panel when chosen', async () => {
+    const wrapper = await mountWithUsdt(usdtInfo)
+    expect(tabLabels(wrapper)).toEqual(['payment.tabTopUp', 'cryptoDeposit.tab', 'payment.tabSubscribe'])
+    expect(wrapper.find('crypto-deposit-panel-stub').exists()).toBe(false)
+
+    await wrapper.findAll('button').find((button) => button.text() === 'cryptoDeposit.tab')!.trigger('click')
+    const panel = wrapper.get('crypto-deposit-panel-stub')
+    expect(panel.attributes('username')).toBe('demo-user')
+    expect(wrapper.text()).not.toContain('payment.rechargeAccount')
+    wrapper.unmount()
+  })
+
+  it('opens directly from a ?tab=usdt link', async () => {
+    const wrapper = await mountWithUsdt(usdtInfo, { tab: 'usdt' })
+    expect(wrapper.find('crypto-deposit-panel-stub').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('stays reachable during maintenance so users can still see their deposits', async () => {
+    const wrapper = await mountWithUsdt({ ...usdtInfo, available: false, reason: 'unverified' })
+    expect(tabLabels(wrapper)).toContain('cryptoDeposit.tab')
+    wrapper.unmount()
+  })
+
+  it('is hidden when the site turned it off or disabled balance top-ups', async () => {
+    const off = await mountWithUsdt({ ...usdtInfo, available: false, reason: 'disabled' }, { tab: 'usdt' })
+    expect(tabLabels(off)).not.toContain('cryptoDeposit.tab')
+    expect(off.find('crypto-deposit-panel-stub').exists()).toBe(false)
+    off.unmount()
+
+    const noBalance = await mountWithUsdt(usdtInfo, { tab: 'usdt' }, { balance_disabled: true })
+    expect(tabLabels(noBalance)).not.toContain('cryptoDeposit.tab')
+    expect(noBalance.find('crypto-deposit-panel-stub').exists()).toBe(false)
+    noBalance.unmount()
+  })
+
+  it('does not hold the page back while the USDT info is still loading', async () => {
+    getCryptoDepositInfo.mockReset().mockReturnValue(new Promise(() => {}))
+    const wrapper = await mountSubscriptionPlanList(1)
+    expect(tabLabels(wrapper)).toEqual(['payment.tabTopUp', 'payment.tabSubscribe'])
+    expect(wrapper.findAllComponents(SubscriptionPlanCard)).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('refreshes the balance when a deposit is credited', async () => {
+    const wrapper = await mountWithUsdt(usdtInfo, { tab: 'usdt' })
+    refreshUser.mockReset().mockResolvedValue(undefined)
+    await wrapper.getComponent({ name: 'CryptoDepositPanel' }).vm.$emit('credited')
+    expect(refreshUser).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })
 })

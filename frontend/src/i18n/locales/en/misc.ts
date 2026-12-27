@@ -315,6 +315,7 @@ export default {
       link: 'Link',
       alipay_direct: 'Alipay (Direct)',
       wxpay_direct: 'WeChat Pay (Direct)',
+      usdt: 'USDT (on-chain)',
     },
     status: {
       pending: 'Pending',

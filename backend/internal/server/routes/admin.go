@@ -134,6 +134,7 @@ func RegisterAdminRoutes(
 		// 操作审计日志
 		registerAuditLogRoutes(admin, h, stepUpAuth)
 		registerSecurityAlertRoutes(admin, h, stepUpAuth)
+		registerCryptoDepositAdminRoutes(admin, h, stepUpAuth)
 	}
 }
 

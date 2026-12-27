@@ -95,7 +95,7 @@ function methodColor(type: string): string {
   const c: Record<string, string> = {
     alipay: 'bg-blue-500', wxpay: 'bg-green-500',
     alipay_direct: 'bg-blue-400', wxpay_direct: 'bg-green-400',
-    stripe: 'bg-purple-500',
+    stripe: 'bg-purple-500', usdt: 'bg-emerald-500',
   }
   return c[type] || 'bg-gray-400'
 }

@@ -1,0 +1,36 @@
+{
+  "_generated_by": "contracts/deposit-forwarder/test/Vectors.t.sol via forge test; do not edit by hand",
+  "salt_domain": "birdapi:deposit:v1:",
+  "salt_formula": "keccak256(utf8(salt_domain) ++ uint64_big_endian(index))",
+  "address_formula": "last20bytes(keccak256(0xff ++ hub ++ salt ++ init_code_hash))",
+  "address_format": "eip55",
+  "hub": "0x5615dEB798BB3E4dFa0139dFa1b3D433Cc23b72f",
+  "treasury": "0x1111111111111111111111111111111111111111",
+  "owner": "0x2222222222222222222222222222222222222222",
+  "init_code_hash": "0x1321f35da70a0d380e9e2e487cedfed1e1e6245f8fff10caa7cc57143eab66ac",
+  "vectors": [
+    {"index": "0", "salt": "0x175575c1c055cd5f26c7238f9f0948b2bfc780af5c0ab7cba081701aed216a0b", "address": "0x264C28019845Dd69C7D7130155a0c93c3E2242cd"},
+    {"index": "1", "salt": "0x9a82d612385e60115e27904b28ae6da190ee2858cf9f5feea68e1b23c8fdd980", "address": "0x3ec997B77280EA1D56a9D828ed99B98f386f876e"},
+    {"index": "2", "salt": "0xccc7cfed8b7cf20834232f4a026586865da7c4eb58ad4519236a0dbdbd1dbfb5", "address": "0x35faC7920c2Aa36679Bb1d1519c76BA80CCBAbE7"},
+    {"index": "255", "salt": "0xd5dc9717d0e801b1f8885a8fcf187783d5f39bf0dba1197896fa7e45e4d3f51b", "address": "0xcc6db171dF738b7bf3CD2ba6b59F06407a5EEE01"},
+    {"index": "256", "salt": "0x4a775157938f6649ae18c6de52d3909bbe0e744bb2639ee4a5da78575f897a4c", "address": "0x75388a02bB539d8BE1232C2393204a4E7bFCe051"},
+    {"index": "65536", "salt": "0xf8a7b3765db836c4aa68a24b97f143fe6fa602e019862b01cc63523622639cca", "address": "0x53db9089a2F55c1956E9e0Bb0a40F9a24FBe6f01"},
+    {"index": "4294967296", "salt": "0x786a03957e9e843a6cd379570fdcf8a6a71cf763401abcf59694112db4df581b", "address": "0xD5297f88eA2d4496BCd61F5831A7BCF8BE93F1b3"},
+    {"index": "18446744073709551615", "salt": "0x6ba3b2c2040e776144d2ca86b6cc907d8fb41bf7a8916423259d967cfc6fdeac", "address": "0x5489d2071C8F4D2376DdE87dAf96605E8842F5a9"}
+  ],
+  "selectors": {
+    "sweepERC20(bytes32,address)": "0xc17be753",
+    "TREASURY()": "0x2d2c5565",
+    "initCodeHash()": "0xdb4c545e",
+    "isOperator(address)": "0x6d70f7ae",
+    "isTokenAllowed(address)": "0xf9eaee0d",
+    "paused()": "0x5c975abb",
+    "owner()": "0x8da5cb5b",
+    "predictDepositAddress(bytes32)": "0xea87fb47",
+    "computeSalt(uint64)": "0x2cfaf71d",
+    "enforceTokenAllowlist()": "0xb6ab6aa8"
+  },
+  "event_topics": {
+    "DepositSweptERC20(bytes32,address,address,address,uint256)": "0xc90f329ab6fdf8d6ab927a85dd491fd874517042738ffb7aacd6dd4bb1b6aa4d"
+  }
+}

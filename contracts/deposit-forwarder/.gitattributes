@@ -1,0 +1,6 @@
+# Bytecode (and therefore every CREATE2 address) depends on the exact source bytes:
+# keep LF even on Windows checkouts with core.autocrlf=true.
+*.sol text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.md text eol=lf

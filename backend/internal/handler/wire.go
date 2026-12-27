@@ -2,6 +2,7 @@ package handler
 
 import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/cryptodeposit"
 	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/securityaudit"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -49,6 +50,7 @@ func ProvideAdminHandlers(
 	auditLogHandler *admin.AuditLogHandler,
 	securityAlertHandler *admin.SecurityAlertHandler,
 	profitHandler *admin.ProfitHandler,
+	cryptoDepositHandler *admin.CryptoDepositHandler,
 	upstreamBalance *service.UpstreamBalanceService,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
@@ -99,6 +101,7 @@ func ProvideAdminHandlers(
 		AuditLog:               auditLogHandler,
 		SecurityAlert:          securityAlertHandler,
 		Profit:                 profitHandler,
+		CryptoDeposit:          cryptoDepositHandler,
 	}
 }
 
@@ -210,6 +213,7 @@ func ProvideHandlers(
 	availableChannelHandler *AvailableChannelHandler,
 	modelPlazaHandler *ModelPlazaHandler,
 	pricingBoardHandler *PricingBoardHandler,
+	cryptoDepositHandler *CryptoDepositHandler,
 	asyncImageHandler *AsyncImageHandler,
 	batchImageHandler *BatchImageHandler,
 	_ *service.IdempotencyCoordinator,
@@ -238,6 +242,7 @@ func ProvideHandlers(
 		AvailableChannel: availableChannelHandler,
 		ModelPlaza:       modelPlazaHandler,
 		PricingBoard:     pricingBoardHandler,
+		CryptoDeposit:    cryptoDepositHandler,
 		AsyncImage:       asyncImageHandler,
 		BatchImage:       batchImageHandler,
 	}
@@ -266,6 +271,8 @@ var ProviderSet = wire.NewSet(
 	NewAvailableChannelHandler,
 	NewModelPlazaHandler,
 	NewPricingBoardHandler,
+	NewCryptoDepositHandler,
+	ProvideAdminCryptoDepositHandler,
 	NewAsyncImageHandler,
 	ProvideBatchImageHandler,
 
@@ -312,3 +319,9 @@ var ProviderSet = wire.NewSet(
 	ProvideAdminHandlers,
 	ProvideHandlers,
 )
+
+// ProvideAdminCryptoDepositHandler builds the admin-side deposit handler with
+// the same error translation as the user side.
+func ProvideAdminCryptoDepositHandler(svc *cryptodeposit.Service) *admin.CryptoDepositHandler {
+	return admin.NewCryptoDepositHandler(svc, CryptoDepositError)
+}

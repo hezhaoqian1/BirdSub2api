@@ -1,0 +1,398 @@
+package cryptodeposit
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math/big"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "github.com/lib/pq"
+	"github.com/shopspring/decimal"
+)
+
+// These tests run PGStore and migration 263 against a real PostgreSQL. They
+// are skipped unless CRYPTO_DEPOSIT_TEST_DSN names a database the test may
+// create a scratch schema in, for example:
+//
+//	CRYPTO_DEPOSIT_TEST_DSN='postgres://postgres:pw@127.0.0.1:25432/sub2api?sslmode=disable' go test ./internal/cryptodeposit/
+func openTestPG(t *testing.T) *sql.DB {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("CRYPTO_DEPOSIT_TEST_DSN"))
+	if dsn == "" {
+		t.Skip("CRYPTO_DEPOSIT_TEST_DSN is not set")
+	}
+	admin, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("cd_test_%d", time.Now().UnixNano())
+	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
+		t.Fatalf("create schema: %v", err)
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("postgres", dsn+sep+"search_path="+schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = db.Close()
+		_, _ = admin.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+		_ = admin.Close()
+	})
+	// The only table of the host application the store reads.
+	if _, err := db.Exec(`CREATE TABLE users (id BIGINT PRIMARY KEY, email TEXT NOT NULL);
+		INSERT INTO users VALUES (7, 'seven@example.com'), (8, 'eight@example.com')`); err != nil {
+		t.Fatal(err)
+	}
+	migration, err := os.ReadFile("../../migrations/263_crypto_deposit.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // must be safe to run twice
+		if _, err := db.Exec(string(migration)); err != nil {
+			t.Fatalf("migration 263: %v", err)
+		}
+	}
+	return db
+}
+
+func TestPGStoreFullFlow(t *testing.T) {
+	db := openTestPG(t)
+	h := newHarnessOn(t, NewPGStore(db), time.Now())
+	ctx := h.ctx()
+
+	addr := h.address(7)
+	if again := h.address(7); again != addr {
+		t.Fatalf("address changed: %s -> %s", addr.Hex(), again.Hex())
+	}
+	other := h.address(8)
+	if other == addr {
+		t.Fatal("two users share an address")
+	}
+	if want := DepositAddress(h.pins.Hub, h.pins.InitCodeHash, 1); addr != want {
+		t.Fatalf("first address %s, want index 1 = %s", addr.Hex(), want.Hex())
+	}
+
+	tx := h.pay(addr, "10")
+	h.pay(addr, "0.5")
+	h.pay(other, "123.456789012345678")
+	h.tick()
+	views, err := h.svc.Deposits(ctx, 7, 20)
+	if err != nil || len(views) != 2 || views[0].Status != StatusConfirming {
+		t.Fatalf("deposits after first sight: %+v %v", views, err)
+	}
+	h.confirm()
+	h.tick()
+	if h.orders.balanceOf(7) != "66.50" || h.orders.balanceOf(8) != "820.99" {
+		t.Fatalf("balances %s / %s", h.orders.balanceOf(7), h.orders.balanceOf(8))
+	}
+	views, _ = h.svc.Deposits(ctx, 7, 20)
+	statuses := map[string]string{}
+	for _, v := range views {
+		statuses[v.Amount] = v.Status + "/" + v.CreditAmount
+	}
+	if statuses["10"] != "credited/66.50" || statuses["0.5"] != "below_min/" {
+		t.Fatalf("statuses: %v", statuses)
+	}
+
+	// Exact 18-decimal amounts survive the round trip.
+	rows, total, err := h.svc.AdminDeposits(ctx, DepositFilter{UserID: 8}, 1, 20)
+	if err != nil || total != 1 || rows[0].Amount != "123.456789012345678" || rows[0].UserEmail != "eight@example.com" {
+		t.Fatalf("admin deposits for user 8: %+v %d %v", rows, total, err)
+	}
+	for name, f := range map[string]DepositFilter{
+		"by status":   {Status: StatusBelowMin},
+		"by tx hash":  {Search: tx.Hex()},
+		"by tx piece": {Search: strings.ToUpper(tx.Hex()[10:30])},
+		"by email":    {Search: "SEVEN@", Status: StatusCredited},
+		"by address":  {Search: addr.Hex()[:12], Status: StatusCredited},
+	} {
+		if _, total, err := h.svc.AdminDeposits(ctx, f, 1, 20); err != nil || total != 1 {
+			t.Errorf("filter %s: total %d, %v", name, total, err)
+		}
+	}
+	if _, total, _ := h.svc.AdminDeposits(ctx, DepositFilter{Search: "100%_"}, 1, 20); total != 0 {
+		t.Errorf("LIKE wildcards in a search term must be literal, matched %d rows", total)
+	}
+
+	// Forwarding.
+	if err := h.svc.RequestSweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 6 {
+		h.tick()
+		h.clock.Advance(time.Second) // a later request is a new request
+		if err := h.svc.RequestSweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := h.treasuryBalance(); got != "133.956789012345678" {
+		t.Fatalf("treasury holds %s", got)
+	}
+	sweeps, total, err := h.svc.AdminSweeps(ctx, 1, 20)
+	if err != nil || total != 2 || sweeps[0].Status != SweepConfirmed || sweeps[1].Status != SweepConfirmed || sweeps[0].Fee == "" {
+		t.Fatalf("sweeps: %+v %d %v", sweeps, total, err)
+	}
+	rows, _, _ = h.svc.AdminDeposits(ctx, DepositFilter{}, 1, 20)
+	for _, r := range rows {
+		if r.Swept == nil || !*r.Swept {
+			t.Fatalf("deposit %d not marked forwarded", r.ID)
+		}
+	}
+
+	st, err := h.svc.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Stats.AddressCount != 2 || st.Stats.DepositCount != 2 || st.Stats.TotalAmount != "133.46" ||
+		st.Stats.TotalCredit != "887.49" || st.Stats.TodayCount != 2 || st.Stats.UnsweptAmount != "0" ||
+		st.Stats.SweptAmount != "133.96" || st.Stats.SweepFees == "0" {
+		t.Fatalf("stats: %+v", st.Stats)
+	}
+	if len(st.Chains) != 1 || !st.Chains[0].Hub.Verified || !st.Chains[0].Hub.Sweepable || st.Chains[0].Head == 0 || st.Chains[0].OperatorBalance == "" {
+		t.Fatalf("chain status: %+v", st.Chains)
+	}
+
+	addresses, total, err := h.svc.AdminAddresses(ctx, "", 1, 20)
+	if err != nil || total != 2 || !addresses[0].Current {
+		t.Fatalf("addresses: %+v %d %v", addresses, total, err)
+	}
+	for _, search := range []string{"eight@", other.Hex()[2:14], "8"} {
+		got, total, err := h.svc.AdminAddresses(ctx, search, 1, 20)
+		if err != nil || total != 1 || got[0].UserID != 8 || got[0].DepositCount != 1 || got[0].TotalCredited != "123.46" {
+			t.Errorf("address search %q: %+v %d %v", search, got, total, err)
+		}
+	}
+
+	before, _ := NewPGStore(db).ChainState(ctx, ChainBSC)
+	target, err := h.svc.Rescan(ctx, ChainBSC, 50)
+	after, _ := NewPGStore(db).ChainState(ctx, ChainBSC)
+	if err != nil || after.Cursor != target || after.Cursor != before.Cursor-50 {
+		t.Fatalf("rescan: target %d, cursor %d -> %d, %v", target, before.Cursor, after.Cursor, err)
+	}
+	h.tick()
+	if h.orders.count() != 2 {
+		t.Fatalf("a rescan credited again: %d orders", h.orders.count())
+	}
+}
+
+func TestPGStoreRules(t *testing.T) {
+	db := openTestPG(t)
+	store := NewPGStore(db)
+	ctx := context.Background()
+	hub, initCodeHash := Address{0xaa}, Hash{0xbb}
+	derive := func(i uint64) Address { return DepositAddress(hub, initCodeHash, i) }
+
+	// Concurrent first requests of one user converge on one row; indexes are
+	// never shared between users.
+	var wg sync.WaitGroup
+	got := make([]*AddressRow, 40)
+	for i := range got {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			row, err := store.AllocateAddress(ctx, int64(100+i%4), hub, initCodeHash, derive)
+			if err != nil {
+				t.Errorf("AllocateAddress: %v", err)
+				return
+			}
+			got[i] = row
+		}()
+	}
+	wg.Wait()
+	byUser, byIndex := map[int64]Address{}, map[uint64]int64{}
+	for _, row := range got {
+		if row == nil {
+			t.Fatal("missing row")
+		}
+		if prev, ok := byUser[row.UserID]; ok && prev != row.Address {
+			t.Fatalf("user %d got two addresses", row.UserID)
+		}
+		byUser[row.UserID] = row.Address
+		if owner, ok := byIndex[row.Index]; ok && owner != row.UserID {
+			t.Fatalf("index %d given to users %d and %d", row.Index, owner, row.UserID)
+		}
+		byIndex[row.Index] = row.UserID
+		if row.Index == 0 || row.Address != derive(row.Index) || row.Hub != hub || row.InitCodeHash != initCodeHash {
+			t.Fatalf("bad row: %+v", row)
+		}
+	}
+	if len(byUser) != 4 || len(byIndex) != 4 {
+		t.Fatalf("%d users, %d indexes", len(byUser), len(byIndex))
+	}
+	// A new hub means new addresses for the same users.
+	hub2 := Address{0xcc}
+	row2, err := store.AllocateAddress(ctx, 100, hub2, initCodeHash, func(i uint64) Address { return DepositAddress(hub2, initCodeHash, i) })
+	if err != nil || row2.Address == byUser[100] {
+		t.Fatalf("address under a new hub: %+v %v", row2, err)
+	}
+	if found, err := store.FindAddress(ctx, byUser[100]); err != nil || found == nil || found.UserID != 100 {
+		t.Fatalf("FindAddress: %+v %v", found, err)
+	}
+	if missing, err := store.FindAddress(ctx, Address{0x01}); err != nil || missing != nil {
+		t.Fatalf("FindAddress of an unknown address: %+v %v", missing, err)
+	}
+	if page, err := store.AddressesAfter(ctx, 0, 3); err != nil || len(page) != 3 {
+		t.Fatalf("AddressesAfter: %d %v", len(page), err)
+	}
+
+	// Deposit status rules.
+	token := Address{0x55}
+	dep := Deposit{
+		Chain: ChainBSC, TxHash: Hash{0x01}, LogIndex: 4, BlockNumber: 100, BlockHash: Hash{0x10}, TokenSymbol: "USDT",
+		TokenContract: token, From: Address{0x02}, To: byUser[100], UserID: 100,
+		AmountRaw: big.NewInt(5_000_000_000_000_000_000), Amount: decimal.RequireFromString("5"),
+	}
+	if inserted, err := store.UpsertDeposit(ctx, dep); err != nil || !inserted {
+		t.Fatalf("first upsert: %v %v", inserted, err)
+	}
+	moved := dep
+	moved.BlockNumber, moved.BlockHash = 103, Hash{0x13}
+	if inserted, err := store.UpsertDeposit(ctx, moved); err != nil || inserted {
+		t.Fatalf("second upsert: %v %v", inserted, err)
+	}
+	list, _ := store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10)
+	if len(list) != 1 || list[0].BlockNumber != 103 || list[0].BlockHash != (Hash{0x13}) || list[0].AmountRaw.Cmp(dep.AmountRaw) != 0 {
+		t.Fatalf("after re-sighting: %+v", list)
+	}
+	id := list[0].ID
+	// The same (tx, log) reported with another amount is not the same transfer.
+	forged := dep
+	forged.AmountRaw, forged.Amount = big.NewInt(9), decimal.RequireFromString("0.000000000000000009")
+	forged.BlockNumber = 999
+	if _, err := store.UpsertDeposit(ctx, forged); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10); list[0].BlockNumber != 103 {
+		t.Fatal("a conflicting report overwrote the recorded transfer")
+	}
+	if err := store.NoteDepositFailure(ctx, id, strings.Repeat("x", 2000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDepositStatus(ctx, id, StatusCredited, ""); err == nil {
+		t.Fatal("MarkDepositStatus must not be a way to mark a deposit credited")
+	}
+	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertDeposit(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10); len(list) != 1 || list[0].FailCount != 1 {
+		t.Fatalf("a dropped deposit seen again must wait for confirmation again: %+v", list)
+	}
+	if err := store.MarkDepositCredited(ctx, id, 77, decimal.RequireFromString("6.65"), decimal.RequireFromString("33.25")); err != nil {
+		t.Fatal(err)
+	}
+	later := moved
+	later.BlockNumber = 500
+	if _, err := store.UpsertDeposit(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "late"); err != nil {
+		t.Fatal(err)
+	}
+	credited, _ := store.DepositsByStatus(ctx, ChainBSC, StatusCredited, 10)
+	if len(credited) != 1 || credited[0].BlockNumber != 103 || credited[0].PaymentOrderID == nil || *credited[0].PaymentOrderID != 77 ||
+		credited[0].CreditAmount.Decimal.String() != "33.25" || credited[0].CreditedAt == nil {
+		t.Fatalf("a credited deposit must be final: %+v", credited)
+	}
+
+	// One forwarding transaction in flight per chain.
+	sw := Sweep{
+		Chain: ChainBSC, Address: byUser[100], Index: 1, TokenSymbol: "USDT", TokenContract: token,
+		Amount: decimal.RequireFromString("5"), Hub: hub, Operator: Address{0x0f}, Nonce: 3, GasLimit: 500000,
+		GasPrice: big.NewInt(55_000_000), TxHash: Hash{0x77}, RawTx: "0xf86b",
+	}
+	first, err := store.InsertSweep(ctx, sw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertSweep(ctx, sw); err == nil {
+		t.Fatal("a second in-flight sweep on the same chain was accepted")
+	}
+	inflight, err := store.InflightSweep(ctx, ChainBSC)
+	if err != nil || inflight == nil || inflight.ID != first || inflight.Nonce != 3 || inflight.GasPrice.Int64() != 55_000_000 || inflight.RawTx != "0xf86b" {
+		t.Fatalf("in-flight sweep: %+v %v", inflight, err)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), 10); len(cands) != 1 || cands[0].Pending.String() != "5" || cands[0].Index != credited[0].indexOf(got) {
+		t.Fatalf("candidates: %+v", cands)
+	}
+	if err := store.FinishSweep(ctx, first, SweepFailed, sw.Amount, decimal.NullDecimal{}, "reverted"); err != nil {
+		t.Fatal(err)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), 10); len(cands) != 0 {
+		t.Fatalf("an address whose sweep just failed must back off: %+v", cands)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 1 {
+		t.Fatalf("after the back-off the address is a candidate again: %+v", cands)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub2, time.Now().Add(time.Hour), 10); len(cands) != 0 {
+		t.Fatalf("addresses of another hub cannot be swept through this one: %+v", cands)
+	}
+	second, err := store.InsertSweep(ctx, sw)
+	if err != nil {
+		t.Fatalf("after the first one finished: %v", err)
+	}
+	fee := decimal.NullDecimal{Decimal: decimal.RequireFromString("0.0000238"), Valid: true}
+	if err := store.FinishSweep(ctx, second, SweepConfirmed, sw.Amount, fee, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 102, second); err != nil {
+		t.Fatal(err)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 1 {
+		t.Fatal("a deposit mined after the sweep's block was marked forwarded")
+	}
+	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 103, second); err != nil {
+		t.Fatal(err)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 0 {
+		t.Fatalf("still a candidate after being forwarded: %+v", cands)
+	}
+	if n, err := store.CountSweepsSince(ctx, ChainBSC, time.Now().Add(-time.Hour)); err != nil || n != 2 {
+		t.Fatalf("CountSweepsSince: %d %v", n, err)
+	}
+
+	// Chain state.
+	if state, err := store.ChainState(ctx, ChainBSC); err != nil || state != nil {
+		t.Fatalf("state before the first scan: %+v %v", state, err)
+	}
+	if err := store.SaveHubStatus(ctx, ChainBSC, `{"verified":true}`, decimal.NullDecimal{Decimal: decimal.RequireFromString("0.0123"), Valid: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveScanProgress(ctx, ChainBSC, 1000, 1010); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RewindCursor(ctx, ChainBSC, 2000); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.ChainState(ctx, ChainBSC)
+	if err != nil || state.Cursor != 1000 || state.Head != 1010 || !parseHubStatus(state.HubStatus).Verified || state.OperatorBalance.Decimal.String() != "0.0123" {
+		t.Fatalf("state: %+v %v (RewindCursor must never move forward)", state, err)
+	}
+	if err := store.RewindCursor(ctx, ChainBSC, 900); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ = store.ChainState(ctx, ChainBSC); state.Cursor != 900 {
+		t.Fatalf("cursor %d after rewind", state.Cursor)
+	}
+}
+
+// indexOf finds the derivation index of the deposit's address among rows.
+func (d Deposit) indexOf(rows []*AddressRow) uint64 {
+	for _, r := range rows {
+		if r != nil && r.Address == d.To {
+			return r.Index
+		}
+	}
+	return 0
+}

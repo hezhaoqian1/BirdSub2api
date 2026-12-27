@@ -777,6 +777,19 @@ const routes: RouteRecordRaw[] = [
       requiresPayment: true
     }
   },
+  {
+    path: '/admin/orders/usdt',
+    name: 'AdminCryptoDeposit',
+    component: () => import('@/views/admin/orders/AdminCryptoDepositView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'USDT Deposits',
+      titleKey: 'cryptoDeposit.admin.title',
+      descriptionKey: 'cryptoDeposit.admin.description',
+      requiresPayment: true
+    }
+  },
 
   // ==================== 404 Not Found ====================
   {
