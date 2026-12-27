@@ -1206,7 +1206,7 @@ func TestTinyTransfersDoNotDelayOtherDeposits(t *testing.T) {
 	h := newHarness(t)
 	noisy, honest := h.address(7), h.address(8)
 	for range 450 {
-		h.pay(noisy, "0.0001")
+		h.pay(noisy, "0.02")
 	}
 	h.pay(honest, "10")
 	h.confirm()

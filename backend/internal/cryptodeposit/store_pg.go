@@ -311,8 +311,10 @@ func scanDeposit(row rowScanner, extra ...any) (*Deposit, error) {
 }
 
 // UpsertDeposit records a transfer the first time it is seen. Seeing it again
-// refreshes its block position, and brings a row that had been dropped by a
-// reorg back to 'confirming'. A credited row is never touched.
+// refreshes the row, and brings one that had been dropped by a reorg back to
+// 'confirming'. A row may also turn out to describe the transfer wrongly,
+// because the node that reported it first did: the later report replaces it,
+// and starts its confirmation afresh. A credited row is never touched.
 func (s *PGStore) UpsertDeposit(ctx context.Context, d Deposit) (bool, error) {
 	if d.AmountRaw == nil || d.AmountRaw.Sign() <= 0 {
 		return false, errors.New("deposit amount must be positive")
@@ -323,15 +325,22 @@ func (s *PGStore) UpsertDeposit(ctx context.Context, d Deposit) (bool, error) {
 		        token_contract, from_address, to_address, user_id, amount_raw, amount, status)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'confirming')
 		ON CONFLICT (chain, tx_hash, log_index) DO UPDATE
-		   SET block_number = EXCLUDED.block_number,
-		       block_hash   = EXCLUDED.block_hash,
-		       status       = 'confirming',
-		       last_error   = '',
-		       updated_at   = NOW()
+		   SET block_number   = EXCLUDED.block_number,
+		       block_hash     = EXCLUDED.block_hash,
+		       token_symbol   = EXCLUDED.token_symbol,
+		       token_contract = EXCLUDED.token_contract,
+		       from_address   = EXCLUDED.from_address,
+		       to_address     = EXCLUDED.to_address,
+		       user_id        = EXCLUDED.user_id,
+		       amount_raw     = EXCLUDED.amount_raw,
+		       amount         = EXCLUDED.amount,
+		       status         = 'confirming',
+		       fail_count     = CASE WHEN `+sameDeposit+` THEN crypto_deposits.fail_count ELSE 0 END,
+		       detected_at    = CASE WHEN `+sameDeposit+` THEN crypto_deposits.detected_at ELSE NOW() END,
+		       last_error     = '',
+		       updated_at     = NOW()
 		 WHERE crypto_deposits.status IN ('confirming', 'dropped')
-		   AND crypto_deposits.token_contract = EXCLUDED.token_contract
-		   AND crypto_deposits.to_address = EXCLUDED.to_address
-		   AND crypto_deposits.amount_raw = EXCLUDED.amount_raw
+		    OR (crypto_deposits.status = 'below_min' AND crypto_deposits.amount_raw <> EXCLUDED.amount_raw)
 		RETURNING (xmax = 0)`,
 		d.Chain, d.TxHash.Hex(), d.LogIndex, int64(d.BlockNumber), d.BlockHash.Hex(), d.TokenSymbol,
 		d.TokenContract.Lower(), d.From.Lower(), d.To.Lower(), d.UserID, d.AmountRaw.String(), d.Amount.String(),
@@ -341,6 +350,14 @@ func (s *PGStore) UpsertDeposit(ctx context.Context, d Deposit) (bool, error) {
 	}
 	return inserted, err
 }
+
+// sameDeposit is true for a confirming row that describes the transfer the way
+// the new report does.
+const sameDeposit = `crypto_deposits.status = 'confirming'
+		            AND crypto_deposits.token_contract = EXCLUDED.token_contract
+		            AND crypto_deposits.from_address = EXCLUDED.from_address
+		            AND crypto_deposits.to_address = EXCLUDED.to_address
+		            AND crypto_deposits.amount_raw = EXCLUDED.amount_raw`
 
 // CloseBelowMinimum closes confirming deposits that are too small to credit.
 func (s *PGStore) CloseBelowMinimum(ctx context.Context, chain string, min decimal.Decimal, upToBlock uint64, note string) (int, error) {
@@ -366,11 +383,16 @@ func (s *PGStore) CreditedInAnotherBlock(ctx context.Context, chain string, txHa
 	return found, err
 }
 
-// DepositsByStatus lists the oldest deposits in one status on one chain.
-func (s *PGStore) DepositsByStatus(ctx context.Context, chain, status string, limit int) ([]Deposit, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT `+depositColumns+` FROM crypto_deposits d WHERE d.chain = $1 AND d.status = $2 ORDER BY d.id LIMIT $3`,
-		chain, status, limit)
+// DepositsToConfirm lists the confirming deposits that are deep enough, in the
+// order they are to be checked: see Store.
+func (s *PGStore) DepositsToConfirm(ctx context.Context, chain string, upToBlock uint64, limit int) ([]Deposit, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+depositColumns+` FROM crypto_deposits d
+		 WHERE d.chain = $1 AND d.status = 'confirming' AND d.block_number <= $2
+		   AND (d.fail_count < $3 OR d.updated_at < NOW() - $4 * INTERVAL '1 second')
+		 ORDER BY ROW_NUMBER() OVER (PARTITION BY d.user_id ORDER BY d.fail_count, d.id), d.fail_count, d.id
+		 LIMIT $5`,
+		chain, int64(upToBlock), confirmTries, int(confirmPause.Seconds()), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -391,14 +413,21 @@ func collectDeposits(rows *sql.Rows) ([]Deposit, error) {
 }
 
 // MarkDepositCredited closes a deposit after the balance was added.
-func (s *PGStore) MarkDepositCredited(ctx context.Context, id, orderID int64, rate, creditAmount decimal.Decimal) error {
-	_, err := s.db.ExecContext(ctx, `
+func (s *PGStore) MarkDepositCredited(ctx context.Context, d Deposit, orderID int64, rate, creditAmount decimal.Decimal) error {
+	res, err := s.db.ExecContext(ctx, `
 		UPDATE crypto_deposits
 		   SET status = 'credited', payment_order_id = $2, credit_rate = $3, credit_amount = $4,
 		       credited_at = COALESCE(credited_at, NOW()), last_error = '', updated_at = NOW()
-		 WHERE id = $1 AND status IN ('confirming', 'credited')`,
-		id, orderID, rate.String(), creditAmount.String())
-	return err
+		 WHERE id = $1 AND status IN ('confirming', 'credited')
+		   AND token_contract = $5 AND to_address = $6 AND amount_raw = $7`,
+		d.ID, orderID, rate.String(), creditAmount.String(), d.TokenContract.Lower(), d.To.Lower(), d.AmountRaw.String())
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.Join(errDepositChanged, err)
+	}
+	return nil
 }
 
 // MarkDepositStatus moves a confirming deposit to below_min or dropped.
@@ -699,7 +728,7 @@ func (s *PGStore) SweepCandidates(ctx context.Context, chain string, hub Address
 // MarkDepositsSwept flags every confirmed deposit into an address up to a
 // block as forwarded. Deposits that arrive after the forwarding transaction
 // stay unswept and are picked up by the next one.
-func (s *PGStore) MarkDepositsSwept(ctx context.Context, chain string, addr, token Address, upToBlock uint64, sweepID int64) error {
+func (s *PGStore) MarkDepositsSwept(ctx context.Context, chain string, addr, token Address, beforeBlock uint64, sweepID int64) error {
 	var sweepArg any
 	if sweepID > 0 {
 		sweepArg = sweepID
@@ -707,8 +736,8 @@ func (s *PGStore) MarkDepositsSwept(ctx context.Context, chain string, addr, tok
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE crypto_deposits SET swept = TRUE, sweep_id = $5, updated_at = NOW()
 		 WHERE chain = $1 AND to_address = $2 AND token_contract = $3 AND NOT swept
-		   AND status IN ('credited', 'below_min') AND block_number <= $4`,
-		chain, addr.Lower(), token.Lower(), int64(upToBlock), sweepArg)
+		   AND status IN ('credited', 'below_min') AND block_number < $4`,
+		chain, addr.Lower(), token.Lower(), int64(beforeBlock), sweepArg)
 	return err
 }
 

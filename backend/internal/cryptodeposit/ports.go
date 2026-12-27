@@ -244,8 +244,14 @@ type Store interface {
 
 	// Deposits
 	UpsertDeposit(ctx context.Context, d Deposit) (inserted bool, err error)
-	DepositsByStatus(ctx context.Context, chain, status string, limit int) ([]Deposit, error)
-	MarkDepositCredited(ctx context.Context, id, orderID int64, rate, creditAmount decimal.Decimal) error
+	// DepositsToConfirm lists confirming deposits in blocks up to upToBlock in
+	// the order they are to be checked. Users take turns, and what has failed
+	// before comes after what has not, so nobody can hold up the others with
+	// many deposits or with ones that can never be confirmed.
+	DepositsToConfirm(ctx context.Context, chain string, upToBlock uint64, limit int) ([]Deposit, error)
+	// MarkDepositCredited closes the row of d, if it still describes the
+	// transfer that was verified and paid.
+	MarkDepositCredited(ctx context.Context, d Deposit, orderID int64, rate, creditAmount decimal.Decimal) error
 	MarkDepositStatus(ctx context.Context, id int64, status, note string) error
 	NoteDepositFailure(ctx context.Context, id int64, note string) error
 	// CloseBelowMinimum marks every confirming deposit smaller than min, in
@@ -268,7 +274,9 @@ type Store interface {
 	// failure later than failedSince, or after a broadcast that every node
 	// refused (note starts with sweepRefusedNote) later than refusedSince.
 	SweepCandidates(ctx context.Context, chain string, hub Address, failedSince, refusedSince time.Time, limit int) ([]SweepCandidate, error)
-	MarkDepositsSwept(ctx context.Context, chain string, addr, token Address, upToBlock uint64, sweepID int64) error
+	// MarkDepositsSwept marks the deposits mined before beforeBlock as
+	// forwarded. One in that very block may have come after the sweep.
+	MarkDepositsSwept(ctx context.Context, chain string, addr, token Address, beforeBlock uint64, sweepID int64) error
 	CountSweepsSince(ctx context.Context, chain string, since time.Time) (int, error)
 	PageSweeps(ctx context.Context, page, pageSize int) ([]Sweep, int, error)
 

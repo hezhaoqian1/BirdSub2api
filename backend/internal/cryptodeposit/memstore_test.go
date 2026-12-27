@@ -1,8 +1,10 @@
 package cryptodeposit
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ type memStore struct {
 	sweeps           []*Sweep
 	states           map[string]*ChainState
 	emails           map[int64]string
+	failedAt         map[int64]time.Time // deposit -> its last failed confirmation
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -125,9 +128,15 @@ func (m *memStore) UpsertDeposit(_ context.Context, d Deposit) (bool, error) {
 	defer m.mu.Unlock()
 	for _, e := range m.deposits {
 		if e.Chain == d.Chain && e.TxHash == d.TxHash && e.LogIndex == d.LogIndex {
-			if (e.Status == StatusConfirming || e.Status == StatusDropped) &&
-				e.TokenContract == d.TokenContract && e.To == d.To && e.AmountRaw.Cmp(d.AmountRaw) == 0 {
-				e.BlockNumber, e.BlockHash, e.Status, e.LastError = d.BlockNumber, d.BlockHash, StatusConfirming, ""
+			sameAmount := e.AmountRaw.Cmp(d.AmountRaw) == 0
+			if e.Status == StatusConfirming || e.Status == StatusDropped || (e.Status == StatusBelowMin && !sameAmount) {
+				same := e.Status == StatusConfirming && e.TokenContract == d.TokenContract && e.From == d.From && e.To == d.To && sameAmount
+				c := d
+				c.ID, c.Status, c.DetectedAt, c.Swept, c.SweepID = e.ID, StatusConfirming, m.now(), e.Swept, e.SweepID
+				if same {
+					c.DetectedAt, c.FailCount = e.DetectedAt, e.FailCount
+				}
+				*e = c
 			}
 			return false, nil
 		}
@@ -138,16 +147,33 @@ func (m *memStore) UpsertDeposit(_ context.Context, d Deposit) (bool, error) {
 	return true, nil
 }
 
-func (m *memStore) DepositsByStatus(_ context.Context, chain, status string, limit int) ([]Deposit, error) {
+func (m *memStore) DepositsToConfirm(_ context.Context, chain string, upToBlock uint64, limit int) ([]Deposit, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []Deposit
+	byUser := map[int64][]Deposit{}
 	for _, d := range m.deposits {
-		if d.Chain == chain && d.Status == status && len(out) < limit {
-			out = append(out, *d)
+		if d.Chain != chain || d.Status != StatusConfirming || d.BlockNumber > upToBlock ||
+			(d.FailCount >= confirmTries && m.now().Sub(m.failedAt[d.ID]) < confirmPause) {
+			continue
 		}
+		byUser[d.UserID] = append(byUser[d.UserID], *d)
 	}
-	return out, nil
+	first := func(a, b Deposit) int { return cmp.Or(cmp.Compare(a.FailCount, b.FailCount), cmp.Compare(a.ID, b.ID)) }
+	var out []Deposit
+	for turn, more := 0, true; more; turn++ {
+		var round []Deposit
+		for _, rows := range byUser {
+			if turn == 0 {
+				slices.SortFunc(rows, first)
+			}
+			if turn < len(rows) {
+				round = append(round, rows[turn])
+			}
+		}
+		slices.SortFunc(round, first)
+		out, more = append(out, round...), len(round) > 0
+	}
+	return out[:min(limit, len(out))], nil
 }
 
 func (m *memStore) deposit(id int64) *Deposit {
@@ -159,12 +185,13 @@ func (m *memStore) deposit(id int64) *Deposit {
 	return nil
 }
 
-func (m *memStore) MarkDepositCredited(_ context.Context, id, orderID int64, rate, creditAmount decimal.Decimal) error {
+func (m *memStore) MarkDepositCredited(_ context.Context, paid Deposit, orderID int64, rate, creditAmount decimal.Decimal) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	d := m.deposit(id)
-	if d == nil || (d.Status != StatusConfirming && d.Status != StatusCredited) {
-		return nil
+	d := m.deposit(paid.ID)
+	if d == nil || (d.Status != StatusConfirming && d.Status != StatusCredited) ||
+		d.TokenContract != paid.TokenContract || d.To != paid.To || d.AmountRaw.Cmp(paid.AmountRaw) != 0 {
+		return errDepositChanged
 	}
 	now := m.now()
 	d.Status, d.PaymentOrderID, d.LastError = StatusCredited, &orderID, ""
@@ -193,6 +220,10 @@ func (m *memStore) NoteDepositFailure(_ context.Context, id int64, note string) 
 	defer m.mu.Unlock()
 	if d := m.deposit(id); d != nil && d.Status == StatusConfirming {
 		d.FailCount++
+		if m.failedAt == nil {
+			m.failedAt = map[int64]time.Time{}
+		}
+		m.failedAt[id] = m.now()
 		d.LastError = note
 	}
 	return nil
@@ -374,12 +405,12 @@ func (m *memStore) SweepCandidates(_ context.Context, chain string, hub Address,
 	return out, nil
 }
 
-func (m *memStore) MarkDepositsSwept(_ context.Context, chain string, addr, token Address, upToBlock uint64, sweepID int64) error {
+func (m *memStore) MarkDepositsSwept(_ context.Context, chain string, addr, token Address, beforeBlock uint64, sweepID int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, d := range m.deposits {
 		if d.Chain == chain && d.To == addr && d.TokenContract == token && !d.Swept &&
-			(d.Status == StatusCredited || d.Status == StatusBelowMin) && d.BlockNumber <= upToBlock {
+			(d.Status == StatusCredited || d.Status == StatusBelowMin) && d.BlockNumber < beforeBlock {
 			d.Swept = true
 			if sweepID > 0 {
 				id := sweepID

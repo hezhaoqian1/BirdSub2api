@@ -47,6 +47,29 @@ func isRangeLimit(err error) bool {
 	return false
 }
 
+// errTooLarge means that a question has a longer answer than we read. Asking
+// the same again, here or elsewhere, gives the same.
+var errTooLarge = errors.New("answer too large")
+
+// isResultLimit reports whether a node refused eth_getLogs because of how much
+// there is to return, not because of how many blocks were asked for.
+func isResultLimit(err error) bool {
+	if errors.Is(err, errTooLarge) {
+		return true
+	}
+	var re *RPCError
+	if !errors.As(err, &re) {
+		return false
+	}
+	msg := strings.ToLower(re.Message)
+	for _, needle := range []string{"too many results", "response size", "query returned", "too large"} {
+		if strings.Contains(msg, needle) {
+			return !isRateLimit(msg)
+		}
+	}
+	return false
+}
+
 // isRateLimit reports whether a (lower-cased) refusal is about how often the
 // node is asked, not about what it was asked. "rate limit exceeded" must not
 // be read as "that span is too wide": the span would be halved down to the
@@ -128,6 +151,14 @@ const (
 	minLogRange     = 5
 	rpcTimeout      = 12 * time.Second
 	rpcMaxBody      = 8 << 20
+	// logsMaxBody is enough for some 3,000 transfers. Anybody can make a log
+	// answer as long as they like, a few thousand empty transfers to one
+	// deposit address cost next to nothing, so a longer answer is not read to
+	// its end: the question is split instead (see Service.readTransfers).
+	// oneBlockMaxBody is for a question that cannot be split any further, and
+	// more than one block can hold (80M gas is about 14 MiB of transfers).
+	logsMaxBody     = 2 << 20
+	oneBlockMaxBody = 32 << 20
 	// rpcUserAgent names the client. Without it Go sends "Go-http-client/…",
 	// which some free endpoints refuse outright (measured: HTTP 403 from one
 	// behind a CDN, 200 with any explicit client name).
@@ -312,6 +343,11 @@ type rpcResponse struct {
 
 // CallOn sends one request to one endpoint.
 func (p *RPCPool) CallOn(ctx context.Context, endpoint, method string, params any, out any) error {
+	return p.callOn(ctx, endpoint, method, params, out, rpcMaxBody)
+}
+
+// callOn is CallOn that reads at most maxBody bytes of the answer.
+func (p *RPCPool) callOn(ctx context.Context, endpoint, method string, params any, out any, maxBody int64) error {
 	if params == nil {
 		params = []any{}
 	}
@@ -331,12 +367,12 @@ func (p *RPCPool) CallOn(ctx context.Context, endpoint, method string, params an
 		return fmt.Errorf("%s: %w", redactURL(endpoint), transportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, rpcMaxBody+1))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return fmt.Errorf("%s: read response: %w", redactURL(endpoint), transportError(err))
 	}
-	if len(raw) > rpcMaxBody {
-		return fmt.Errorf("%s: response too large", redactURL(endpoint))
+	if int64(len(raw)) > maxBody {
+		return fmt.Errorf("%s: %w", redactURL(endpoint), errTooLarge)
 	}
 	var parsed rpcResponse
 	if jsonErr := json.Unmarshal(raw, &parsed); jsonErr != nil {
@@ -737,6 +773,7 @@ func (p *RPCPool) transferLogs(ctx context.Context, second bool, token Address, 
 
 func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Address, recipientTopics []string, start, to uint64) ([]RPCLog, uint64, error) {
 	var last error
+	tooLarge := false
 	endpoints := p.Endpoints()
 	if second {
 		if endpoints = p.otherProviders(); len(endpoints) == 0 {
@@ -776,8 +813,12 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Addr
 				FromBlock: HexUint64(start), ToBlock: HexUint64(end), Address: token.Lower(),
 				Topics: []any{topicTransfer.Hex(), nil, recipientTopics},
 			}
+			maxBody := int64(logsMaxBody)
+			if start == end && len(recipientTopics) == 1 {
+				maxBody = oneBlockMaxBody
+			}
 			var logs []RPCLog
-			err := p.CallOn(ctx, ep, "eth_getLogs", []any{filter}, &logs)
+			err := p.callOn(ctx, ep, "eth_getLogs", []any{filter}, &logs, maxBody)
 			if err == nil {
 				p.markOK(ep)
 				p.noteRangeOK(ep, span, to-start+1 > span)
@@ -797,12 +838,16 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Addr
 			if asked := end - start + 1; errors.Is(err, errTimeout) && ctx.Err() == nil && asked > initialLogRange {
 				p.noteRangeRefused(ep, asked)
 			}
+			tooLarge = tooLarge || isResultLimit(err)
 			p.noteFailure(ctx, ep, err)
 			last = err
 			break
 		}
 	}
-	if last == nil {
+	switch {
+	case tooLarge:
+		return nil, 0, errTooLarge // whatever the others said, asking for less may work
+	case last == nil:
 		last = errors.New("no RPC endpoint configured")
 	}
 	return nil, 0, last
@@ -933,37 +978,6 @@ func (p *RPCPool) FinalOn(ctx context.Context, endpoint string, block uint64) (b
 	return n >= block, nil
 }
 
-// Final reports whether any endpoint calls `block` finalized. A "not yet" is
-// not the last word: that node may simply be behind, or stuck, and the caller
-// would wait for it for ever.
-func (p *RPCPool) Final(ctx context.Context, block uint64) (bool, error) {
-	last := errors.New("no RPC endpoint configured")
-	answered := false
-	for _, ep := range p.Endpoints() {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		err := p.verifyChain(ctx, ep)
-		if err == nil {
-			var final bool
-			if final, err = p.FinalOn(ctx, ep, block); err == nil {
-				p.markOK(ep)
-				if final {
-					return true, nil
-				}
-				answered = true
-				continue
-			}
-		}
-		p.noteFailure(ctx, ep, err)
-		last = err
-	}
-	if answered {
-		return false, nil
-	}
-	return false, last
-}
-
 // ReceiptOn fetches a receipt from one endpoint. A nil receipt with a nil
 // error means the endpoint does not know the transaction.
 func (p *RPCPool) ReceiptOn(ctx context.Context, endpoint string, txHash Hash) (*RPCReceipt, error) {
@@ -1057,8 +1071,9 @@ func (p *RPCPool) CodeSize(ctx context.Context, addr Address) (int, error) {
 
 // AgreedWord reads one word from a contract and returns it once two different
 // providers have given the same answer. It is for answers that lead to an
-// alarm: one lagging or lying node must neither raise one nor hide the reason.
-func (p *RPCPool) AgreedWord(ctx context.Context, to Address, data []byte) (Hash, error) {
+// alarm, or to money being booked as moved: one lagging or lying node must not
+// be enough for either.
+func (p *RPCPool) AgreedWord(ctx context.Context, to Address, data []byte, block string) (Hash, error) {
 	msg := callMsg{To: to.Lower(), Data: HexBytes(data)}
 	saidBy := map[Hash]map[string]bool{}
 	var last error
@@ -1069,7 +1084,7 @@ func (p *RPCPool) AgreedWord(ctx context.Context, to Address, data []byte) (Hash
 		var out string
 		err := p.verifyChain(ctx, ep)
 		if err == nil {
-			err = p.CallOn(ctx, ep, "eth_call", []any{msg, "latest"}, &out)
+			err = p.CallOn(ctx, ep, "eth_call", []any{msg, block}, &out)
 		}
 		var w Hash
 		if err == nil {

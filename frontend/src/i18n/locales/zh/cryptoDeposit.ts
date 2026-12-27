@@ -65,7 +65,7 @@ export default {
     statusHint: {
       confirming: '区块确认 {current}/{required}，确认完成后自动到账',
       below_min: '低于最低充值金额，未入账。',
-      dropped: '这笔交易已被链上撤销，没有入账。'
+      dropped: '这笔交易没有通过链上核对，没有入账。如有疑问请联系客服。'
     },
     lookup: {
       title: '转了账，但这里没有记录？',

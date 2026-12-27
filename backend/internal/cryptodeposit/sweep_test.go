@@ -465,7 +465,8 @@ func TestSweepIsBookedOnlyOnceFinal(t *testing.T) {
 }
 
 // A successful transaction without the contract's own event moved nothing.
-// Here one node makes the receipt up; the money is still at the address.
+// Here the receipts are made up; the money is still at the address. One node
+// alone settles nothing at all.
 func TestSweepWithoutProofIsNotBookedAsForwarded(t *testing.T) {
 	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
 	creditedDeposit(t, h, 7, "10")
@@ -474,12 +475,16 @@ func TestSweepWithoutProofIsNotBookedAsForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.a.set(func(n *fakeNode) {
-		n.forgedReceipts[tx.Hash] = &RPCReceipt{
-			Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
-			TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
-		}
-	})
+	empty := &RPCReceipt{
+		Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
+		TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
+	}
+	h.a.set(func(n *fakeNode) { n.forgedReceipts[tx.Hash] = empty })
+	h.tick()
+	if s := h.store.allSweeps()[0]; s.Status != SweepSent {
+		t.Fatalf("status %q on the word of one node", s.Status)
+	}
+	h.b.set(func(n *fakeNode) { n.forgedReceipts[tx.Hash] = empty })
 	h.tick()
 	if s := h.store.allSweeps()[0]; s.Status != SweepFailed {
 		t.Fatalf("status %q", s.Status)

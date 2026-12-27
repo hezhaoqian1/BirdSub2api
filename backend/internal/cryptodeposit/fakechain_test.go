@@ -372,12 +372,15 @@ type fakeNode struct {
 	// maxRecipients / logsOff reproduce what free nodes do: cap the address
 	// list of one eth_getLogs, or refuse the method altogether.
 	maxRecipients int
+	maxResults    int // refuse to return more logs than this
 	logsOff       bool
 	chainID       uint64 // answer eth_chainId with this instead of the real one
 	// forged logs and receipts exist only on this node.
 	forgedLogs     []RPCLog
 	forgedReceipts map[Hash]*RPCReceipt
 	hidden         map[Hash]bool // transactions this node claims not to know
+	zeroBalances   bool          // every token balance is zero, says this node
+	tamper         func(RPCLog) RPCLog
 	calls          map[string]int
 	logSpans       []uint64
 	userAgents     map[string]bool // every User-Agent this node was sent
@@ -646,6 +649,9 @@ func (n *fakeNode) ethCall(to Address, data []byte, view uint64) (any, error) {
 		return nil, &fakeRPCError{code: 3, msg: "execution reverted"}
 	}
 	if sel == selBalanceOf {
+		if n.zeroBalances {
+			return word(Hash{}), nil
+		}
 		holder, _ := WordAddress(arg())
 		bal := new(big.Int).Set(c.balance(to, holder))
 		// Transfers in blocks after `view` have not happened yet as far as
@@ -733,7 +739,13 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 		if len(lg.Topics) != 3 || lg.Topics[0] != topic0 || !wanted[lg.Topics[2]] {
 			continue
 		}
+		if n.tamper != nil {
+			lg = n.tamper(lg)
+		}
 		out = append(out, lg)
+	}
+	if n.maxResults > 0 && len(out) > n.maxResults {
+		return nil, &fakeRPCError{code: -32005, msg: fmt.Sprintf("query returned more than %d results", n.maxResults)}
 	}
 	return out, nil
 }
