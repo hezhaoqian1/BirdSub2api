@@ -32,6 +32,8 @@ func CryptoDepositError(err error) error {
 		return infraerrors.ServiceUnavailable("CRYPTO_DEPOSIT_DISABLED", "USDT deposits are not available")
 	case errors.Is(err, cryptodeposit.ErrUnavailable):
 		return infraerrors.ServiceUnavailable("CRYPTO_DEPOSIT_UNAVAILABLE", "USDT deposits are under maintenance, please try again later")
+	case errors.Is(err, cryptodeposit.ErrAddressLimit):
+		return infraerrors.ServiceUnavailable("CRYPTO_DEPOSIT_ADDRESS_LIMIT", "no new deposit addresses can be issued right now, please try again tomorrow or contact support")
 	case errors.Is(err, cryptodeposit.ErrRateLimited):
 		return infraerrors.TooManyRequests("CRYPTO_DEPOSIT_RATE_LIMITED", "too many lookups, please try again in a minute")
 	case errors.Is(err, cryptodeposit.ErrBadTxHash):

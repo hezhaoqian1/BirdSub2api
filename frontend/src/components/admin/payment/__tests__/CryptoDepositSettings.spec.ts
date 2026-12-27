@@ -7,6 +7,7 @@ const api = vi.hoisted(() => ({
   updateConfig: vi.fn(),
   probeRPC: vi.fn(),
   rescan: vi.fn(),
+  cancelRescan: vi.fn(),
 }))
 const toasts = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn() }))
 const stepUpRun = vi.hoisted(() => vi.fn(async (action: () => Promise<unknown>) => action()))
@@ -61,8 +62,9 @@ function probeRow(host: string, overrides: Partial<CryptoEndpointProbe> = {}): C
   return { host, operator: host.replace('https://', ''), ok: true, head: 141642700, latency_ms: 200, can_scan: true, ...overrides }
 }
 
-async function mountSettings() {
+async function mountSettings(props: { rescanRemaining?: number } = {}) {
   const wrapper = mount(CryptoDepositSettings, {
+    props,
     global: { stubs: { Icon: true, LoadingSpinner: true, TotpStepUpDialog: true } },
   })
   await flushPromises()
@@ -176,5 +178,29 @@ describe('USDT deposit settings', () => {
     await wrapper.findAll('button').find((b) => b.text().includes('cryptoDeposit.admin.settings.rpcDefault'))!.trigger('click')
     expect((box.element as HTMLTextAreaElement).value).toBe(DEFAULT_RPC.join('\n'))
     expect(api.updateConfig).not.toHaveBeenCalled()
+  })
+
+  it('shows a running rescan with a way to stop it, and nothing when there is none', async () => {
+    const idle = await mountSettings()
+    expect(idle.find('[data-testid="crypto-deposit-rescan-running"]').exists()).toBe(false)
+
+    const wrapper = await mountSettings({ rescanRemaining: 12800 })
+    expect(wrapper.get('[data-testid="crypto-deposit-rescan-running"]').text()).toContain('12,800')
+    api.cancelRescan.mockResolvedValue({ data: { cancelled: true } })
+    await wrapper.get('[data-testid="crypto-deposit-rescan-cancel"]').trigger('click')
+    await flushPromises()
+
+    expect(api.cancelRescan).toHaveBeenCalledWith('bsc')
+    expect(toasts.showSuccess).toHaveBeenCalledWith('cryptoDeposit.admin.settings.rescanCancelled')
+    expect(wrapper.emitted('changed')).toHaveLength(1)
+  })
+
+  it('saves the daily cap on new addresses as a number', async () => {
+    const wrapper = await mountSettings()
+    await wrapper.get('[data-testid="crypto-deposit-address-limit"]').setValue('1200')
+    api.updateConfig.mockImplementation(async (config) => ({ data: config }))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(api.updateConfig.mock.calls[0][0].address_daily_limit).toBe(1200)
   })
 })

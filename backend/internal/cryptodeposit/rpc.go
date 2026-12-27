@@ -36,7 +36,26 @@ func isRangeLimit(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(re.Message)
+	if isRateLimit(msg) {
+		return false
+	}
 	for _, needle := range []string{"range", "limit exceeded", "too many results", "more than", "response size", "query returned"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// isRateLimit reports whether a (lower-cased) refusal is about how often the
+// node is asked, not about what it was asked. "rate limit exceeded" must not
+// be read as "that span is too wide": the span would be halved down to the
+// minimum for nothing, and the node asked five times as often as before.
+func isRateLimit(msg string) bool {
+	for _, needle := range []string{
+		"rate limit", "rate-limit", "ratelimit", "rate exceeded", "too many requests", "requests per",
+		"request limit", "throttl", "quota", "compute units", "capacity",
+	} {
 		if strings.Contains(msg, needle) {
 			return true
 		}
@@ -81,8 +100,14 @@ type endpointState struct {
 	lastError string
 	lastOK    time.Time
 	maxRange  uint64 // largest eth_getLogs span this endpoint is known to accept
-	rangeCap  uint64 // span it is known to refuse; never try this much again
-	head      uint64 // the newest block this endpoint has reported
+	rangeCap  uint64 // span it is known to refuse; not tried again while the memory is fresh
+	// rangeCapAt is when rangeCap was last confirmed. A refusal can be a busy
+	// moment and not the node's limit, so it is forgotten after rangeCapTTL.
+	rangeCapAt time.Time
+	head       uint64    // the newest block this endpoint has reported
+	finalized  uint64    // the newest finalized block this endpoint has reported
+	chainOK    time.Time // last time the endpoint proved it serves the pool's chain
+	logsServed int       // regular log queries answered since the last second look
 }
 
 // EndpointHealth is the admin-visible view of one endpoint.
@@ -107,14 +132,19 @@ const (
 	// which some free endpoints refuse outright (measured: HTTP 403 from one
 	// behind a CDN, 200 with any explicit client name).
 	rpcUserAgent = "evm-rpc-client/1.0"
+	// rangeCapTTL is how long a refused eth_getLogs span is remembered.
+	rangeCapTTL = 30 * time.Minute
+	// chainIDRecheck is how often an endpoint has to prove its chain again.
+	chainIDRecheck = 10 * time.Minute
 )
 
 // RPCPool talks to one chain through several independent endpoints. A call
 // goes to the healthiest endpoint and moves on only when that one fails.
 type RPCPool struct {
-	chainID uint64
-	client  *http.Client
-	now     func() time.Time
+	chainID      uint64
+	allowPrivate bool
+	client       *http.Client
+	now          func() time.Time
 
 	mu        sync.Mutex
 	endpoints []*endpointState
@@ -146,7 +176,8 @@ func NewRPCPool(chainID uint64, endpoints []string, allowPrivate bool) *RPCPool 
 		Proxy:                 nil,
 	}
 	p := &RPCPool{
-		chainID: chainID,
+		chainID:      chainID,
+		allowPrivate: allowPrivate,
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   rpcTimeout,
@@ -252,6 +283,14 @@ func (p *RPCPool) markFailed(url string, err error) {
 	e.cooldown = p.now().Add(backoff)
 }
 
+// noteFailure is markFailed for a call made with ctx. A call that was cut off
+// because the pass ran out of time says nothing about the node.
+func (p *RPCPool) noteFailure(ctx context.Context, url string, err error) {
+	if ctx.Err() == nil {
+		p.markFailed(url, err)
+	}
+}
+
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -289,12 +328,12 @@ func (p *RPCPool) CallOn(ctx context.Context, endpoint, method string, params an
 	resp, err := p.client.Do(req)
 	if err != nil {
 		// url.Error embeds the full URL, which may carry a key.
-		return fmt.Errorf("%s: %s", redactURL(endpoint), transportMessage(err))
+		return fmt.Errorf("%s: %w", redactURL(endpoint), transportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, rpcMaxBody+1))
 	if err != nil {
-		return fmt.Errorf("%s: read response: %s", redactURL(endpoint), transportMessage(err))
+		return fmt.Errorf("%s: read response: %w", redactURL(endpoint), transportError(err))
 	}
 	if len(raw) > rpcMaxBody {
 		return fmt.Errorf("%s: response too large", redactURL(endpoint))
@@ -318,19 +357,22 @@ func (p *RPCPool) CallOn(ctx context.Context, endpoint, method string, params an
 	return json.Unmarshal(parsed.Result, out)
 }
 
-func transportMessage(err error) string {
+var errTimeout = errors.New("timeout")
+
+// transportError describes a failed request without the URL.
+func transportError(err error) error {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return "timeout"
+		return errTimeout
 	}
 	if errors.Is(err, context.Canceled) {
-		return "cancelled"
+		return errors.New("cancelled")
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Err != nil {
-		return opErr.Op + ": " + opErr.Err.Error()
+		return errors.New(opErr.Op + ": " + opErr.Err.Error())
 	}
-	return "connection failed"
+	return errors.New("connection failed")
 }
 
 // Call tries endpoints in preference order and returns the first answer. A
@@ -350,6 +392,11 @@ func (p *RPCPool) callAny(ctx context.Context, method string, params any, out an
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
+		if err := p.verifyChain(ctx, ep); err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
 		err := p.CallOn(ctx, ep, method, params, out)
 		if err == nil {
 			p.markOK(ep)
@@ -359,7 +406,7 @@ func (p *RPCPool) callAny(ctx context.Context, method string, params any, out an
 			p.markOK(ep)
 			return ep, err
 		}
-		p.markFailed(ep, err)
+		p.noteFailure(ctx, ep, err)
 		last = err
 	}
 	return "", last
@@ -384,44 +431,121 @@ func (p *RPCPool) BlockNumber(ctx context.Context) (uint64, error) {
 	return n, nil
 }
 
-// HeadAtLeast returns the chain head from the first endpoint that has reached
-// block `floor` (the scanner's cursor). An endpoint that is behind it is a
-// lagging node: it is put on cooldown and the next one is asked. When every
-// endpoint is behind, the highest head seen is returned.
-func (p *RPCPool) HeadAtLeast(ctx context.Context, floor uint64) (uint64, error) {
+// errNoSecondHead: fewer than two providers could say where the chain is.
+var errNoSecondHead = errors.New("only one provider's node says where the chain is; a second one must agree before scanning moves on")
+
+// maxHeadSpread is how far apart two providers' heads may be before a further
+// provider is asked (about 27 s of BSC blocks; answers to a slow and a fast
+// node are easily ten seconds apart). A node that has stopped syncing keeps
+// answering with the same block, politely and for ever.
+const maxHeadSpread = 60
+
+// AgreedHead returns the newest block that the nodes of two different
+// providers have both reached, which is at least `floor` (the scanner's
+// cursor). The scanner treats every block up to the head as read, so the head
+// must not be one node's word: a node that is wrong about it (misconfigured,
+// faulty or hostile) would move the cursor past blocks that do not exist yet,
+// and deposits mined into them later would never be looked at.
+//
+// Normally two answers settle it. When they are far apart, one of the two is
+// wrong and there is no telling which, so further providers are asked and the
+// second-highest answer counts: one node that is ahead cannot push it past
+// the real head, and one that is stuck cannot hold it back.
+//
+// A node below `floor`, or far behind the agreed head, is put on cooldown.
+// When every node that answers is below the floor, the highest head seen is
+// returned and the caller waits. With a single provider at or above the floor
+// the answer is errNoSecondHead: nothing can be credited on one provider's
+// word either.
+func (p *RPCPool) AgreedHead(ctx context.Context, floor uint64) (uint64, error) {
 	endpoints := p.Endpoints()
 	if len(endpoints) == 0 {
 		return 0, errors.New("no RPC endpoint configured")
 	}
 	var (
-		best     uint64
-		answered bool
-		last     error
+		heads   = map[string]uint64{} // provider -> its head, for providers at or above the floor
+		read    = map[string]uint64{} // endpoint -> the same
+		lagBest uint64
+		lagging bool
+		last    error
 	)
-	for _, ep := range endpoints {
+	ask := func(ep string) {
+		n, err := uint64(0), p.verifyChain(ctx, ep)
+		if err == nil {
+			n, err = p.BlockNumberOn(ctx, ep)
+		}
+		switch {
+		case err != nil:
+			p.noteFailure(ctx, ep, err)
+			last = err
+		case n < floor:
+			p.noteFailure(ctx, ep, fmt.Errorf("lagging: at block %d, scanner is at %d", n, floor))
+			lagging = true
+			lagBest = max(lagBest, n)
+		default:
+			operator := operatorFor(ep, p.allowPrivate)
+			heads[operator] = max(heads[operator], n)
+			read[ep] = n
+		}
+	}
+	// One endpoint per provider first; a provider's other endpoints only if
+	// that did not settle it.
+	var spare []string
+	asked := map[string]bool{}
+	settled := false
+	for i := 0; i < len(endpoints)+len(spare) && !settled; i++ {
 		if ctx.Err() != nil {
 			return 0, ctx.Err()
 		}
-		n, err := p.BlockNumberOn(ctx, ep)
-		if err != nil {
-			p.markFailed(ep, err)
-			last = err
-			continue
+		var ep string
+		if i < len(endpoints) {
+			ep = endpoints[i]
+			if operator := operatorFor(ep, p.allowPrivate); asked[operator] {
+				spare = append(spare, ep)
+				continue
+			} else {
+				asked[operator] = true
+			}
+		} else {
+			ep = spare[i-len(endpoints)]
 		}
-		if n >= floor {
-			p.markOK(ep)
-			return n, nil
-		}
-		p.markFailed(ep, fmt.Errorf("lagging: at block %d, scanner is at %d", n, floor))
-		answered = true
-		if n > best {
-			best = n
+		ask(ep)
+		if first, second := topTwo(heads); len(heads) >= 2 && first-second <= maxHeadSpread {
+			settled = true
 		}
 	}
-	if answered {
-		return best, nil
+	switch {
+	case len(heads) >= 2:
+		_, agreed := topTwo(heads)
+		for ep, n := range read {
+			if n+maxHeadSpread < agreed {
+				p.markFailed(ep, fmt.Errorf("lagging: at block %d, others are at %d", n, agreed))
+			} else {
+				p.markOK(ep)
+			}
+		}
+		return agreed, nil
+	case len(heads) == 1:
+		for ep := range read {
+			p.markOK(ep)
+		}
+		return 0, errNoSecondHead
+	case lagging:
+		return lagBest, nil
 	}
 	return 0, last
+}
+
+func topTwo(heads map[string]uint64) (first, second uint64) {
+	for _, n := range heads {
+		switch {
+		case n > first:
+			first, second = n, first
+		case n > second:
+			second = n
+		}
+	}
+	return first, second
 }
 
 // BlockNumberOn returns the head as seen by one specific endpoint.
@@ -453,6 +577,46 @@ func (p *RPCPool) headSeen(url string) uint64 {
 		return e.head
 	}
 	return 0
+}
+
+// highestHeadSeen is the newest block any endpoint of this pool has reported.
+// It is one node's word and must not decide what counts as scanned.
+func (p *RPCPool) highestHeadSeen() uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var best uint64
+	for _, e := range p.endpoints {
+		best = max(best, e.head)
+	}
+	return best
+}
+
+// verifyChain makes sure an endpoint serves this pool's chain before it is
+// asked anything else, and remembers the answer for chainIDRecheck. A URL
+// pasted for another network answers every question plausibly (a block
+// number, an empty list of logs), so nothing it says may be used: its higher
+// block number alone would carry the scanner past blocks nobody has read.
+func (p *RPCPool) verifyChain(ctx context.Context, endpoint string) error {
+	p.mu.Lock()
+	e := p.state(endpoint)
+	fresh := e != nil && !e.chainOK.IsZero() && p.now().Sub(e.chainOK) < chainIDRecheck
+	p.mu.Unlock()
+	if fresh {
+		return nil
+	}
+	id, err := p.ChainIDOn(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	if id != p.chainID {
+		return fmt.Errorf("%s answers for chain %d, not %d", redactURL(endpoint), id, p.chainID)
+	}
+	p.mu.Lock()
+	if e := p.state(endpoint); e != nil {
+		e.chainOK = p.now()
+	}
+	p.mu.Unlock()
+	return nil
 }
 
 // ChainIDOn asks one endpoint which chain it serves.
@@ -498,6 +662,57 @@ type logFilter struct {
 // is one of the given addresses. It splits the span to fit what the endpoint
 // accepts and learns each endpoint's limit as it goes.
 func (p *RPCPool) TransferLogs(ctx context.Context, token Address, recipients []Address, from, to uint64) ([]RPCLog, error) {
+	return p.transferLogs(ctx, false, token, recipients, from, to)
+}
+
+var errNoOtherProvider = errors.New("no node of another provider is configured")
+
+// SecondTransferLogs is TransferLogs answered by another provider than the one
+// the regular scan has been relying on: asking the same node twice would only
+// repeat its mistake.
+func (p *RPCPool) SecondTransferLogs(ctx context.Context, token Address, recipients []Address, from, to uint64) ([]RPCLog, error) {
+	return p.transferLogs(ctx, true, token, recipients, from, to)
+}
+
+// otherProviders lists the endpoints, in preference order, without those of
+// the provider that has answered most of the regular log queries lately. If
+// this instance has not made any, that is the preferred one.
+func (p *RPCPool) otherProviders() []string {
+	endpoints := p.Endpoints()
+	if len(endpoints) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	served := map[string]int{}
+	for _, e := range p.endpoints {
+		served[operatorFor(e.url, p.allowPrivate)] += e.logsServed
+	}
+	p.mu.Unlock()
+	regular := operatorFor(endpoints[0], p.allowPrivate)
+	for _, ep := range endpoints {
+		if operator := operatorFor(ep, p.allowPrivate); served[operator] > served[regular] {
+			regular = operator
+		}
+	}
+	var others []string
+	for _, ep := range endpoints {
+		if operatorFor(ep, p.allowPrivate) != regular {
+			others = append(others, ep)
+		}
+	}
+	return others
+}
+
+// secondLookDone starts the count for the next second look.
+func (p *RPCPool) secondLookDone() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.endpoints {
+		e.logsServed = 0
+	}
+}
+
+func (p *RPCPool) transferLogs(ctx context.Context, second bool, token Address, recipients []Address, from, to uint64) ([]RPCLog, error) {
 	if len(recipients) == 0 || from > to {
 		return nil, nil
 	}
@@ -510,7 +725,7 @@ func (p *RPCPool) TransferLogs(ctx context.Context, token Address, recipients []
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		logs, end, err := p.transferLogsChunk(ctx, token, topics, start, to)
+		logs, end, err := p.transferLogsChunk(ctx, second, token, topics, start, to)
 		if err != nil {
 			return nil, err
 		}
@@ -520,9 +735,23 @@ func (p *RPCPool) TransferLogs(ctx context.Context, token Address, recipients []
 	return all, nil
 }
 
-func (p *RPCPool) transferLogsChunk(ctx context.Context, token Address, recipientTopics []string, start, to uint64) ([]RPCLog, uint64, error) {
+func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Address, recipientTopics []string, start, to uint64) ([]RPCLog, uint64, error) {
 	var last error
-	for _, ep := range p.Endpoints() {
+	endpoints := p.Endpoints()
+	if second {
+		if endpoints = p.otherProviders(); len(endpoints) == 0 {
+			return nil, 0, errNoOtherProvider
+		}
+	}
+	for _, ep := range endpoints {
+		if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+		if err := p.verifyChain(ctx, ep); err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
 		span := p.rangeFor(ep)
 		for {
 			end := start + span - 1
@@ -534,7 +763,7 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, token Address, recipien
 			// nobody looked at. Only ask endpoints known to be that far.
 			if p.headSeen(ep) < end {
 				if _, err := p.BlockNumberOn(ctx, ep); err != nil {
-					p.markFailed(ep, err)
+					p.noteFailure(ctx, ep, err)
 					last = err
 					break
 				}
@@ -552,6 +781,9 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, token Address, recipien
 			if err == nil {
 				p.markOK(ep)
 				p.noteRangeOK(ep, span, to-start+1 > span)
+				if !second {
+					p.noteLogsServed(ep)
+				}
 				return logs, end, nil
 			}
 			if isRangeLimit(err) && span > minLogRange {
@@ -559,7 +791,13 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, token Address, recipien
 				span = p.rangeFor(ep)
 				continue
 			}
-			p.markFailed(ep, err)
+			// Some nodes do not refuse a span that is too long for them, they
+			// just never finish. Ask them for less next time, or every
+			// further query would time out the same way.
+			if asked := end - start + 1; errors.Is(err, errTimeout) && ctx.Err() == nil && asked > initialLogRange {
+				p.noteRangeRefused(ep, asked)
+			}
+			p.noteFailure(ctx, ep, err)
 			last = err
 			break
 		}
@@ -614,6 +852,14 @@ func (p *RPCPool) rangeFor(url string) uint64 {
 	return initialLogRange
 }
 
+func (p *RPCPool) noteLogsServed(url string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e := p.state(url); e != nil {
+		e.logsServed++
+	}
+}
+
 // noteRangeOK widens an endpoint's span while the scanner is behind, so
 // catching up after downtime does not crawl at 25 blocks per request.
 func (p *RPCPool) noteRangeOK(url string, span uint64, behind bool) {
@@ -629,6 +875,9 @@ func (p *RPCPool) noteRangeOK(url string, span uint64, behind bool) {
 	next := span * 2
 	if next > maxLogRange {
 		next = maxLogRange
+	}
+	if e.rangeCap > 0 && p.now().Sub(e.rangeCapAt) > rangeCapTTL {
+		e.rangeCap = 0 // long enough ago: find out again what the node accepts
 	}
 	if e.rangeCap > 0 && next >= e.rangeCap {
 		return
@@ -646,11 +895,73 @@ func (p *RPCPool) noteRangeRefused(url string, span uint64) {
 	if e.rangeCap == 0 || span < e.rangeCap {
 		e.rangeCap = span
 	}
+	e.rangeCapAt = p.now()
 	next := span / 2
 	if next < minLogRange {
 		next = minLogRange
 	}
 	e.maxRange = next
+}
+
+// FinalOn reports whether one endpoint considers `block` finalized: voted for
+// by two thirds of the validators and therefore not replaceable any more. A
+// number of confirmations alone does not say that. One BSC validator produces
+// eight blocks in a row, so 15 confirmations can be the work of two.
+func (p *RPCPool) FinalOn(ctx context.Context, endpoint string, block uint64) (bool, error) {
+	p.mu.Lock()
+	e := p.state(endpoint)
+	known := e != nil && e.finalized >= block
+	p.mu.Unlock()
+	if known {
+		return true, nil
+	}
+	var header struct {
+		Number string `json:"number"`
+	}
+	if err := p.CallOn(ctx, endpoint, "eth_getBlockByNumber", []any{"finalized", false}, &header); err != nil {
+		return false, err
+	}
+	n, err := ParseHexUint64(header.Number)
+	if err != nil {
+		return false, fmt.Errorf("%s: no finalized block: %w", redactURL(endpoint), err)
+	}
+	p.mu.Lock()
+	if e := p.state(endpoint); e != nil {
+		e.finalized = max(e.finalized, n)
+	}
+	p.mu.Unlock()
+	return n >= block, nil
+}
+
+// Final reports whether any endpoint calls `block` finalized. A "not yet" is
+// not the last word: that node may simply be behind, or stuck, and the caller
+// would wait for it for ever.
+func (p *RPCPool) Final(ctx context.Context, block uint64) (bool, error) {
+	last := errors.New("no RPC endpoint configured")
+	answered := false
+	for _, ep := range p.Endpoints() {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		err := p.verifyChain(ctx, ep)
+		if err == nil {
+			var final bool
+			if final, err = p.FinalOn(ctx, ep, block); err == nil {
+				p.markOK(ep)
+				if final {
+					return true, nil
+				}
+				answered = true
+				continue
+			}
+		}
+		p.noteFailure(ctx, ep, err)
+		last = err
+	}
+	if answered {
+		return false, nil
+	}
+	return false, last
 }
 
 // ReceiptOn fetches a receipt from one endpoint. A nil receipt with a nil
@@ -673,22 +984,50 @@ func (p *RPCPool) ReceiptOn(ctx context.Context, endpoint string, txHash Hash) (
 	return &r, nil
 }
 
-// Receipt fetches a receipt from the first endpoint that answers.
+// Receipt fetches a receipt from the first endpoint that has it. A nil
+// receipt with a nil error means at least one endpoint answered and none of
+// those that answered knows the transaction. It is an error only when no
+// endpoint answered at all: one broken node must not turn "not found" into
+// "cannot tell".
 func (p *RPCPool) Receipt(ctx context.Context, txHash Hash) (*RPCReceipt, error) {
+	r, _, err := p.receiptFromAll(ctx, txHash)
+	return r, err
+}
+
+// receiptFromAll is Receipt plus unknownEverywhere: true when every endpoint
+// answered and none of them knows the transaction.
+func (p *RPCPool) receiptFromAll(ctx context.Context, txHash Hash) (r *RPCReceipt, unknownEverywhere bool, err error) {
 	var last error
+	asked, answered := 0, 0
 	for _, ep := range p.Endpoints() {
-		r, err := p.ReceiptOn(ctx, ep, txHash)
-		if err == nil {
-			p.markOK(ep)
-			if r != nil {
-				return r, nil
-			}
-			continue // this node may simply lag; ask the next one
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
 		}
-		p.markFailed(ep, err)
-		last = err
+		asked++
+		if err := p.verifyChain(ctx, ep); err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
+		got, err := p.ReceiptOn(ctx, ep, txHash)
+		if err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
+		p.markOK(ep)
+		if got != nil {
+			return got, false, nil
+		}
+		answered++ // this node may simply lag; ask the next one
 	}
-	return nil, last
+	if answered == 0 {
+		if last == nil {
+			last = errors.New("no RPC endpoint configured")
+		}
+		return nil, false, last
+	}
+	return nil, answered == asked, nil
 }
 
 type callMsg struct {
@@ -716,17 +1055,40 @@ func (p *RPCPool) CodeSize(ctx context.Context, addr Address) (int, error) {
 	return len(b), err
 }
 
-// TokenBalance returns balanceOf(holder) of an ERC-20 token.
-func (p *RPCPool) TokenBalance(ctx context.Context, token, holder Address) (*big.Int, error) {
-	out, err := p.EthCall(ctx, token, EncodeCall(selBalanceOf, AddressWord(holder)))
-	if err != nil {
-		return nil, err
+// TokenBalanceAt returns balanceOf(holder) as of one specific block. An
+// endpoint that has not reached that block (or has already dropped its
+// state) cannot answer and is skipped, so the result is never a stale view
+// from a lagging node.
+func (p *RPCPool) TokenBalanceAt(ctx context.Context, token, holder Address, block uint64) (*big.Int, error) {
+	msg := callMsg{To: token.Lower(), Data: HexBytes(EncodeCall(selBalanceOf, AddressWord(holder)))}
+	var last error
+	for _, ep := range p.Endpoints() {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var out string
+		err := p.verifyChain(ctx, ep)
+		if err == nil {
+			err = p.CallOn(ctx, ep, "eth_call", []any{msg, HexUint64(block)}, &out)
+		}
+		if err == nil {
+			var raw []byte
+			if raw, err = ParseHexBytes(out); err == nil {
+				var w Hash
+				if w, err = wordAt(raw, 0); err == nil {
+					p.markOK(ep)
+					return wordBig(w), nil
+				}
+			}
+			err = fmt.Errorf("%s: no balance for block %d", redactURL(ep), block)
+		}
+		p.noteFailure(ctx, ep, err)
+		last = err
 	}
-	w, err := wordAt(out, 0)
-	if err != nil {
-		return nil, err
+	if last == nil {
+		last = errors.New("no RPC endpoint configured")
 	}
-	return wordBig(w), nil
+	return nil, last
 }
 
 // NativeBalance returns an account's native-coin balance in wei.
@@ -767,12 +1129,22 @@ func (p *RPCPool) Nonce(ctx context.Context, addr Address, tag string) (uint64, 
 	return ParseHexUint64(out)
 }
 
+// errBroadcastUnknown: no node said yes and none said no either.
+var errBroadcastUnknown = errors.New("no node answered the broadcast")
+
 // SendRaw broadcasts a signed transaction to every endpoint that will take it
-// and succeeds if at least one accepted it (or already has it).
+// and succeeds if at least one accepted it (or already has it). When none of
+// them answered at all, the transaction may be on its way nevertheless; the
+// error is errBroadcastUnknown then.
 func (p *RPCPool) SendRaw(ctx context.Context, raw []byte) error {
 	var last error
-	accepted := false
+	accepted, refused := false, false
 	for _, ep := range p.Endpoints() {
+		if err := p.verifyChain(ctx, ep); err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
 		var out string
 		err := p.CallOn(ctx, ep, "eth_sendRawTransaction", []any{HexBytes(raw)}, &out)
 		if err == nil || isAlreadyKnown(err) {
@@ -783,10 +1155,10 @@ func (p *RPCPool) SendRaw(ctx context.Context, raw []byte) error {
 		var re *RPCError
 		if errors.As(err, &re) {
 			// The node understood and refused; that is not an endpoint outage.
-			last = err
+			last, refused = err, true
 			continue
 		}
-		p.markFailed(ep, err)
+		p.noteFailure(ctx, ep, err)
 		last = err
 	}
 	if accepted {
@@ -794,6 +1166,9 @@ func (p *RPCPool) SendRaw(ctx context.Context, raw []byte) error {
 	}
 	if last == nil {
 		last = errors.New("no RPC endpoint configured")
+	}
+	if !refused {
+		return fmt.Errorf("%w: %v", errBroadcastUnknown, last)
 	}
 	return last
 }

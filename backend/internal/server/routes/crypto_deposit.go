@@ -43,6 +43,7 @@ func registerCryptoDepositAdminRoutes(admin *gin.RouterGroup, h *handler.Handler
 		deposit.POST("/sweep-now", h.Admin.CryptoDeposit.SweepNow)
 		deposit.POST("/lookup", h.Admin.CryptoDeposit.Lookup)
 		deposit.POST("/rescan", h.Admin.CryptoDeposit.Rescan)
+		deposit.DELETE("/rescan", h.Admin.CryptoDeposit.CancelRescan)
 		deposit.POST("/rpc-check", h.Admin.CryptoDeposit.ProbeRPC)
 	}
 }

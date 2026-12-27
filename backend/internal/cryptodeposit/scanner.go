@@ -302,22 +302,131 @@ func enabledTokens(cfg Config, chain Chain) []Token {
 	return out
 }
 
-// scan records every Transfer into a watched address between the cursor and
-// the chain head. Deposits are recorded as soon as they are seen so the user
-// gets feedback; they are credited later, by confirm.
-func (s *Service) scan(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) error {
-	all, byAddr := s.watchSnapshot()
-	fresh := s.takeFresh()
-	restoreFresh := func() {
-		s.mu.Lock()
-		s.fresh = append(fresh, s.fresh...)
-		s.mu.Unlock()
-	}
+const (
+	// scanReserve is the part of a pass kept for confirming deposits and
+	// settling the forwarding transaction, which must not wait for a catch-up.
+	scanReserve = 25 * time.Second
+	// rescanStepsPerTick is how much of an admin's rescan one pass does.
+	rescanStepsPerTick = 4
 
+	// See secondLook. The delay is what a backend may lag without a deposit
+	// being missed; delay and batch together stay below the 250 blocks of
+	// history that some free nodes keep.
+	secondLookDelay = 100
+	secondLookBatch = 80
+	secondLookSlice = 8 * time.Second
+	secondLookRetry = time.Minute
+	// When other providers have not managed for this many blocks, anyone may
+	// answer; when nobody has for secondLookSkip blocks, the rest is skipped.
+	secondLookAnyone = 800
+	secondLookSkip   = 3200
+)
+
+// step is how many blocks are read before progress is saved, within limits. A
+// pass that is cut short (a node fails, time runs out) keeps what it has done,
+// so a long catch-up after downtime gets there in steps instead of starting
+// over on every pass. A step that fails is made smaller: it may be too much
+// for the nodes that are left, or for the time there is.
+type step struct {
+	purpose  string
+	min, max uint64
+}
+
+var (
+	scanStep   = step{"scan", 25, 800}
+	rescanStep = step{"rescan", 25, 800}
+	secondStep = step{"second look", 10, 200}
+)
+
+func (s *Service) stepSize(chain string, kind step) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.steps[chain+" "+kind.purpose]; n > 0 {
+		return n
+	}
+	return kind.max
+}
+
+// noteStep adapts the step to what the nodes manage in the time there is.
+func (s *Service) noteStep(chain string, kind step, blocks uint64, took time.Duration, err error) {
+	size := s.stepSize(chain, kind)
+	switch {
+	case err != nil:
+		size = max(size/4, kind.min)
+	case blocks >= size && took < 5*time.Second:
+		size = min(size*2, kind.max)
+	default:
+		return
+	}
+	s.mu.Lock()
+	s.steps[chain+" "+kind.purpose] = size
+	s.mu.Unlock()
+}
+
+// scanBudget is the part of a pass that reading blocks may use.
+func scanBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	return context.WithDeadline(ctx, deadline.Add(-scanReserve))
+}
+
+// timeFor reports whether something that takes about d still fits.
+func timeFor(ctx context.Context, d time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	return ctx.Err() == nil && (!ok || time.Until(deadline) > d)
+}
+
+// scanJob is what one pass reads with.
+type scanJob struct {
+	chain  Chain
+	pool   *RPCPool
+	tokens []Token
+	byAddr map[Address]AddressRow
+}
+
+// recordTransfers stores every Transfer into one of `recipients` in blocks
+// [lo, hi]. Rows that exist already are left alone. second asks for a second
+// opinion: see RPCPool.SecondTransferLogs.
+func (s *Service) recordTransfers(ctx context.Context, job scanJob, recipients []Address, lo, hi uint64, second bool) error {
+	read := job.pool.TransferLogs
+	if second {
+		read = job.pool.SecondTransferLogs
+	}
+	for _, token := range job.tokens {
+		for start := 0; start < len(recipients); start += recipientsPerQuery {
+			end := min(start+recipientsPerQuery, len(recipients))
+			logs, err := read(ctx, token.Contract, recipients[start:end], lo, hi)
+			if err != nil {
+				return err
+			}
+			for _, lg := range logs {
+				d, ok := transferFromLog(job.chain, token, lg, job.byAddr)
+				if !ok || d.BlockNumber < lo || d.BlockNumber > hi {
+					continue
+				}
+				inserted, err := s.store.UpsertDeposit(ctx, d)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					slog.Info("[CryptoDeposit] deposit seen", "chain", job.chain.Key, "user", d.UserID,
+						"token", d.TokenSymbol, "amount", d.Amount.String(), "tx", d.TxHash.Hex())
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// scan records every Transfer into a watched address between the cursor and
+// the chain head, and returns how far it got. Deposits are recorded as soon as
+// they are seen so the user gets feedback; they are credited later, by confirm.
+func (s *Service) scan(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) (position uint64, err error) {
 	state, err := s.store.ChainState(ctx, chain.Key)
 	if err != nil {
-		restoreFresh()
-		return err
+		return 0, err
 	}
 	confirmations := uint64(cfg.Chains[chain.Key].Confirmations)
 	var cursor uint64
@@ -325,67 +434,199 @@ func (s *Service) scan(ctx context.Context, cfg Config, chain Chain, pool *RPCPo
 		cursor = state.Cursor
 	}
 	if cursor == 0 {
-		// First run: start near the head. No address existed before the
-		// feature was switched on, so there is no history to read.
+		// First run: start near the head. No address is issued before the
+		// scanner has a position (see hubVerified), so there is no history
+		// to read.
 		cursor = saturatingSub(head, confirmations)
 	}
 	if cursor > head {
-		restoreFresh()
-		return fmt.Errorf("chain head %d is behind the scan cursor %d", head, cursor)
+		return cursor, fmt.Errorf("chain head %d is behind the scan cursor %d", head, cursor)
 	}
-	from := saturatingSub(cursor+1, scanOverlap)
+	from := cursor + 1
+	if head-cursor <= maxHeadSpread {
+		// At the head, a few blocks are read again: a short reorganisation or
+		// a backend a moment behind may have added something to them. While
+		// catching up that would only slow it down.
+		from = saturatingSub(from, scanOverlap)
+	}
 	to := head
 	if to >= from && to-from+1 > maxBlocksPerTick {
 		to = from + maxBlocksPerTick - 1
 	}
-	tokens := enabledTokens(cfg, chain)
 
-	record := func(recipients []Address, lo, hi uint64) error {
-		for _, token := range tokens {
-			for start := 0; start < len(recipients); start += recipientsPerQuery {
-				end := min(start+recipientsPerQuery, len(recipients))
-				logs, err := pool.TransferLogs(ctx, token.Contract, recipients[start:end], lo, hi)
-				if err != nil {
-					return err
-				}
-				for _, lg := range logs {
-					d, ok := transferFromLog(chain, token, lg, byAddr)
-					if !ok || d.BlockNumber < lo || d.BlockNumber > hi {
-						continue
-					}
-					inserted, err := s.store.UpsertDeposit(ctx, d)
-					if err != nil {
-						return err
-					}
-					if inserted {
-						slog.Info("[CryptoDeposit] deposit seen", "chain", chain.Key, "user", d.UserID,
-							"token", d.TokenSymbol, "amount", d.Amount.String(), "tx", d.TxHash.Hex())
-					}
-				}
+	all, byAddr := s.watchSnapshot()
+	job := scanJob{chain: chain, pool: pool, tokens: enabledTokens(cfg, chain), byAddr: byAddr}
+	budget, cancel := scanBudget(ctx)
+	defer cancel()
+	position = cursor
+	saved := false
+	for lo := from; lo <= to; {
+		hi := min(lo+s.stepSize(chain.Key, scanStep)-1, to)
+		started := time.Now()
+		if err := s.recordTransfers(budget, job, all, lo, hi, false); err != nil {
+			s.noteStep(chain.Key, scanStep, hi-lo+1, 0, err)
+			if budget.Err() == nil {
+				return position, err
 			}
+			if saved {
+				return position, nil // the next pass goes on from here, in smaller steps
+			}
+			return position, fmt.Errorf("blocks %d to %d take longer than one pass: %w", lo, hi, err)
 		}
-		return nil
+		if err := s.store.SaveScanProgress(ctx, chain.Key, max(hi, cursor), head); err != nil {
+			return position, err
+		}
+		position, saved = max(hi, cursor), true
+		took := time.Since(started)
+		s.noteStep(chain.Key, scanStep, hi-lo+1, took, nil)
+		lo = hi + 1
+		if lo <= to && !timeFor(budget, took) {
+			return position, nil // the next pass goes on from here
+		}
 	}
+	if !saved {
+		if err := s.store.SaveScanProgress(ctx, chain.Key, cursor, head); err != nil {
+			return position, err
+		}
+	}
+	s.secondLook(budget, job, all, state, position, head)
+	s.rescan(budget, job, all, state)
+	return position, nil
+}
 
-	if len(all) > 0 && from <= to {
-		if err := record(all, from, to); err != nil {
-			restoreFresh()
-			return err
+// secondLook reads every block once more, a minute after the scan and through
+// another provider. A public endpoint is a pool of machines: one can report the
+// current head while the next one, a few blocks behind, answers the log query
+// with a short list and no error. scanOverlap covers a lag of seconds; this
+// covers one of a minute, and a provider whose log index has stopped, so that
+// a deposit missed that way still arrives on its own.
+//
+// It has its own position and a small share of the pass, and a failure is not
+// a scanner outage: it is a safety net under a scan that works.
+func (s *Service) secondLook(ctx context.Context, job scanJob, all []Address, state *ChainState, position, head uint64) {
+	key := job.chain.Key
+	limit := min(position, saturatingSub(head, secondLookDelay))
+	var done uint64
+	if state != nil {
+		done = state.Second
+	}
+	save := func(to uint64) bool {
+		if err := s.store.SaveSecondLook(ctx, key, done, to); err != nil {
+			slog.Warn("[CryptoDeposit] cannot save the position of the second look", "chain", key, "error", err)
+			return false
+		}
+		done = to
+		return true
+	}
+	if done == 0 {
+		save(limit) // first run
+		return
+	}
+	if limit < done+secondLookBatch {
+		return
+	}
+	s.mu.Lock()
+	wait := s.now().Before(s.secondRetry[key])
+	s.mu.Unlock()
+	if wait {
+		return
+	}
+	if limit-done > secondLookSkip {
+		// Blocks this old have been read long after they were made, or
+		// nobody serves them any more. The recent ones matter.
+		slog.Warn("[CryptoDeposit] second look skips ahead", "chain", key, "from", done+1, "to", limit-secondLookAnyone)
+		if !save(limit - secondLookAnyone) {
+			return
 		}
 	}
-	// A freshly issued address may have received money in blocks this
-	// instance already passed (it was issued by another instance, or between
-	// two passes). Look back far enough to cover that.
-	if len(fresh) > 0 && from > 0 {
-		lo := saturatingSub(head, newAddressBackfill)
-		if hi := from - 1; lo <= hi {
-			if err := record(fresh, lo, hi); err != nil {
-				restoreFresh()
-				return err
+	// If the other providers cannot do it, the regular one may, after a
+	// while: its backends have had time to catch up.
+	others := limit-done <= secondLookAnyone
+	slice, cancel := context.WithTimeout(ctx, secondLookSlice)
+	defer cancel()
+	for done < limit && slice.Err() == nil {
+		hi, started := min(done+s.stepSize(key, secondStep), limit), time.Now()
+		if err := s.recordTransfers(slice, job, all, done+1, hi, others); err != nil {
+			s.noteStep(key, secondStep, hi-done, 0, err)
+			if slice.Err() == nil {
+				slog.Info("[CryptoDeposit] second look put off", "chain", key, "from", done+1, "error", err)
+				s.mu.Lock()
+				s.secondRetry[key] = s.now().Add(secondLookRetry)
+				s.mu.Unlock()
 			}
+			return
+		}
+		s.noteStep(key, secondStep, hi-done, time.Since(started), nil)
+		if !save(hi) {
+			return
 		}
 	}
-	return s.store.SaveScanProgress(ctx, chain.Key, to, head)
+	if done >= limit {
+		job.pool.secondLookDone()
+	}
+}
+
+// rescan works through a block range an admin asked to be read again. It is
+// kept apart from the scan cursor and runs after the regular scan, a few
+// steps per pass: new deposits keep showing up at once while an old range
+// is being re-read, however long that takes. A failure here is not a scanner
+// outage; it is reported when it lasts.
+func (s *Service) rescan(ctx context.Context, job scanJob, all []Address, state *ChainState) {
+	key := job.chain.Key
+	if state == nil || state.RescanTo == 0 || state.RescanFrom > state.RescanTo {
+		s.mu.Lock()
+		delete(s.rescanFailing, key)
+		s.mu.Unlock()
+		return
+	}
+	lo := state.RescanFrom
+	for i := 0; i < rescanStepsPerTick && lo <= state.RescanTo; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		hi, started := min(lo+s.stepSize(key, rescanStep)-1, state.RescanTo), time.Now()
+		err := s.recordTransfers(ctx, job, all, lo, hi, false)
+		s.noteStep(key, rescanStep, hi-lo+1, time.Since(started), err)
+		if err != nil {
+			if ctx.Err() == nil { // else: out of time, not a failure
+				s.noteRescanFailure(ctx, job.chain, lo, err)
+			}
+			return
+		}
+		moved, err := s.store.AdvanceRescan(ctx, key, lo, hi+1)
+		if err != nil {
+			slog.Warn("[CryptoDeposit] cannot save rescan progress", "chain", key, "error", err)
+			return
+		}
+		if !moved {
+			return // the range was changed meanwhile: the next pass reads it afresh
+		}
+		// Progress, however slow, is not being stuck.
+		s.mu.Lock()
+		delete(s.rescanFailing, key)
+		s.mu.Unlock()
+		lo = hi + 1
+	}
+}
+
+func (s *Service) noteRescanFailure(ctx context.Context, chain Chain, block uint64, err error) {
+	s.mu.Lock()
+	since, failing := s.rescanFailing[chain.Key]
+	if !failing {
+		since = s.now()
+		s.rescanFailing[chain.Key] = since
+	}
+	s.mu.Unlock()
+	slog.Warn("[CryptoDeposit] rescan step failed", "chain", chain.Key, "block", block, "error", err)
+	if s.now().Sub(since) < rescanStuckAfter {
+		return
+	}
+	s.alert(ctx, false, "rescan_stuck:"+chain.Key+":"+s.dayKey(),
+		"补扫旧区块进行不下去",
+		"链："+chain.Name,
+		fmt.Sprintf("卡在区块：%d", block),
+		"原因："+truncate(err.Error(), 200),
+		"说明：新充值不受影响，照常到账。免费节点常常不提供太久以前的记录；可以在后台「USDT 充值 → 设置」里取消补扫，改用交易哈希逐笔补查。")
 }
 
 func saturatingSub(a, b uint64) uint64 {
@@ -450,33 +691,15 @@ func receiptProves(r *RPCReceipt, d Deposit) (proves bool, sameTx bool) {
 	return false, true
 }
 
-// endpointOnChain verifies (and caches for ten minutes) that an endpoint
-// really serves the expected chain.
-func (s *Service) endpointOnChain(ctx context.Context, pool *RPCPool, endpoint string, chainID uint64) bool {
-	s.mu.Lock()
-	last, ok := s.chainIDOK[endpoint]
-	s.mu.Unlock()
-	if ok && s.now().Sub(last) < 10*time.Minute {
-		return true
-	}
-	id, err := pool.ChainIDOn(ctx, endpoint)
-	if err != nil || id != chainID {
-		return false
-	}
-	s.mu.Lock()
-	s.chainIDOK[endpoint] = s.now()
-	s.mu.Unlock()
-	return true
-}
-
 // verifyDeposit asks the endpoints one by one for the transaction receipt.
 // The deposit is confirmed when endpoints of two different operators each
-// return a successful receipt holding this exact transfer in this exact block
-// and each already sees the block buried under enough confirmations. One
-// node, however honest it looks, is never enough to add balance.
+// return a successful receipt holding this exact transfer in this exact block,
+// each see the block buried under enough confirmations, and each call it
+// finalized. One node, however honest it looks, is never enough to add
+// balance, and a block that could still be replaced is not either.
 func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool, d Deposit, confirmations uint64) (verdict, string) {
 	agree := map[string]bool{}
-	answered, unknown, contradicted := 0, 0, 0
+	answered, unknown, contradicted, notFinal := 0, 0, 0, 0
 	for _, ep := range pool.Endpoints() {
 		if ctx.Err() != nil {
 			break
@@ -485,7 +708,7 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 		if agree[operator] {
 			continue
 		}
-		if !s.endpointOnChain(ctx, pool, ep, chain.ChainID) {
+		if pool.verifyChain(ctx, ep) != nil {
 			continue
 		}
 		receipt, err := pool.ReceiptOn(ctx, ep, d.TxHash)
@@ -506,6 +729,10 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 		if err != nil || head+1 < d.BlockNumber+confirmations {
 			continue
 		}
+		if final, err := pool.FinalOn(ctx, ep, d.BlockNumber); err != nil || !final {
+			notFinal++
+			continue
+		}
 		agree[operator] = true
 		if len(agree) >= 2 {
 			return verdictConfirmed, ""
@@ -516,6 +743,8 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 		return verdictGone, "no node knows this transaction"
 	case contradicted > 0 && len(agree) == 0 && answered >= 2 && contradicted+unknown == answered:
 		return verdictContradicted, "nodes report the transaction without this transfer, or in another block"
+	case notFinal > 0:
+		return verdictPending, fmt.Sprintf("%d of 2 independent nodes confirmed; %d see the transfer but do not call its block final yet", len(agree), notFinal)
 	default:
 		return verdictPending, fmt.Sprintf("%d of 2 independent nodes confirmed", len(agree))
 	}
@@ -531,6 +760,16 @@ const (
 // confirm credits every recorded deposit that is deep enough and verified.
 func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) {
 	confirmations := uint64(cfg.Chains[chain.Key].Confirmations)
+	// Transfers below the minimum are never credited, so there is nothing to
+	// verify about them. They are closed in one statement, without asking a
+	// node: thousands of tiny transfers cost their sender next to nothing and
+	// must not make everybody else's deposit wait in the queue behind them.
+	if head+1 >= confirmations {
+		if _, err := s.store.CloseBelowMinimum(ctx, chain.Key, cfg.MinDepositAmount(), head+1-confirmations,
+			"below the minimum deposit of "+cfg.MinDeposit); err != nil {
+			slog.Warn("[CryptoDeposit] cannot close deposits below the minimum", "chain", chain.Key, "error", err)
+		}
+	}
 	pending, err := s.store.DepositsByStatus(ctx, chain.Key, StatusConfirming, 200)
 	if err != nil {
 		slog.Warn("[CryptoDeposit] cannot list confirming deposits", "chain", chain.Key, "error", err)
@@ -576,13 +815,17 @@ func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RP
 	}
 }
 
-// depositIdentity derives the order identity of a deposit. The same transfer
-// always maps to the same out_trade_no and recharge code, which is what makes
-// crediting idempotent across retries, restarts and instances.
-func depositIdentity(chain string, txHash Hash, logIndex int) (outTradeNo, rechargeCode string) {
+// depositIdentity derives the order number of a deposit. The same transfer
+// always maps to the same out_trade_no, which is what makes crediting
+// idempotent across retries, restarts and instances.
+//
+// Anyone can compute this value from the chain, so it must never double as a
+// credential. In particular the order's redeem code is not derived here: a
+// predictable code could be redeemed by somebody else through the public
+// redeem endpoint in the moment between its creation and its use.
+func depositIdentity(chain string, txHash Hash, logIndex int) string {
 	digest := Keccak256([]byte("birdapi:crypto-deposit:"+chain+":"), txHash[:], []byte(":"+strconv.Itoa(logIndex)))
-	h := hex.EncodeToString(digest[:])
-	return "CD" + h[:38], "CD-" + h[:24]
+	return "CD" + hex.EncodeToString(digest[:])[:38]
 }
 
 func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit) {
@@ -600,9 +843,27 @@ func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit
 		_ = s.store.NoteDepositFailure(ctx, d.ID, "order host unavailable")
 		return
 	}
-	outTradeNo, rechargeCode := depositIdentity(d.Chain, d.TxHash, d.LogIndex)
+	// A transaction is in one block only. If one of its transfers was already
+	// credited from a different block, the chain was rewritten after we paid,
+	// and this is the same money under a new log index: its identity differs,
+	// so the order number would not catch it.
+	paidElsewhere, err := s.store.CreditedInAnotherBlock(ctx, d.Chain, d.TxHash, d.BlockHash)
+	if err != nil {
+		_ = s.store.NoteDepositFailure(ctx, d.ID, "check for an earlier credit: "+err.Error())
+		return
+	}
+	if paidElsewhere {
+		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, "already credited from another block")
+		s.alert(ctx, true, "credited_elsewhere:"+d.TxHash.Hex(),
+			"同一笔交易换了区块又出现，已拦下，没有重复入账",
+			"用户：#"+strconv.FormatInt(d.UserID, 10),
+			"金额："+d.Amount.String()+" "+d.TokenSymbol,
+			"交易："+chain.ExplorerTx+d.TxHash.Hex(),
+			"说明：链在我们入账之后被改写过，极少见。请人工核对这笔交易和该用户的充值记录。")
+		return
+	}
 	res, err := s.orders.CreditDeposit(ctx, CreditRequest{
-		UserID: d.UserID, OutTradeNo: outTradeNo, RechargeCode: rechargeCode,
+		UserID: d.UserID, OutTradeNo: depositIdentity(d.Chain, d.TxHash, d.LogIndex),
 		CreditAmount: creditAmount, PaidAmount: d.Amount.Round(2), TxHash: d.TxHash.Hex(), PaidAt: s.now(),
 		Snapshot: map[string]any{
 			// USDT and USDC are booked as USD so revenue statistics do not

@@ -327,13 +327,12 @@ func TestDepositIsCreditedOnceAfterConfirmations(t *testing.T) {
 		t.Fatalf("after credit: %+v", d)
 	}
 	req := h.orders.requests[0]
-	wantNo, wantCode := depositIdentity(ChainBSC, tx, 3)
-	if req.OutTradeNo != wantNo || req.RechargeCode != wantCode || req.PaidAmount.String() != "10" ||
+	if req.OutTradeNo != depositIdentity(ChainBSC, tx, 3) || req.PaidAmount.String() != "10" ||
 		req.TxHash != tx.Hex() || req.Snapshot["currency"] != "USD" || req.Snapshot["token"] != "USDT" {
 		t.Fatalf("credit request: %+v", req)
 	}
-	if len(req.OutTradeNo) > 64 || len(req.RechargeCode) > 32 {
-		t.Fatalf("order identity too long for the schema: %q %q", req.OutTradeNo, req.RechargeCode)
+	if len(req.OutTradeNo) > 64 {
+		t.Fatalf("order number too long for the schema: %q", req.OutTradeNo)
 	}
 
 	for range 5 { // more passes, more blocks: still exactly one credit
@@ -424,8 +423,11 @@ func TestBothNodesLyingAboutDifferentThingsCannotCredit(t *testing.T) {
 func TestNodeOnAnotherChainIsNotAWitness(t *testing.T) {
 	h := newHarness(t)
 	addr := h.address(7)
-	h.b.set(func(n *fakeNode) { n.chainID = 97 }) // a testnet node in the list
 	h.pay(addr, "10")
+	h.tick() // seen while both nodes were fine
+	// B turns out to be a testnet node; what it proved earlier has run out.
+	h.b.set(func(n *fakeNode) { n.chainID = 97 })
+	h.clock.Advance(chainIDRecheck + time.Minute)
 	h.confirm()
 	h.later(time.Minute)
 	if h.orders.count() != 0 {
@@ -438,11 +440,73 @@ func TestNodeOnAnotherChainIsNotAWitness(t *testing.T) {
 	}
 }
 
+// A URL for another network in the node list answers everything plausibly,
+// and such networks often have higher block numbers. Nothing it says may
+// move the scanner.
+func TestNodeOnAnotherChainCannotMoveTheScanner(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.clock.Advance(chainIDRecheck + time.Minute)
+	h.a.set(func(n *fakeNode) { n.chainID = 204; n.ahead = 50_000 })
+	before, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	asked := h.a.count("eth_getLogs") + h.a.count("eth_getTransactionReceipt") + h.a.count("eth_blockNumber")
+	h.pay(addr, "10")
+	h.confirm()
+	h.later(time.Minute)
+	after, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if after.Cursor != before.Cursor {
+		t.Fatalf("cursor moved from %d to %d on the word of a node of another chain", before.Cursor, after.Cursor)
+	}
+	if now := h.a.count("eth_getLogs") + h.a.count("eth_getTransactionReceipt") + h.a.count("eth_blockNumber"); now != asked {
+		t.Fatalf("the foreign node was still asked about blocks and deposits (%d calls)", now-asked)
+	}
+	bsc, _ := LookupChain(ChainBSC)
+	cfg, _ := h.svc.config(h.ctx())
+	found := false
+	for _, ep := range h.svc.pool(bsc, cfg.Chains[ChainBSC].RPC).Health() {
+		found = found || strings.Contains(ep.LastError, "chain 204")
+	}
+	if !found {
+		t.Fatal("the node's health record should say it is on the wrong network")
+	}
+	h.a.set(func(n *fakeNode) { n.chainID = 0; n.ahead = 0 })
+	h.later(3 * time.Minute)
+	h.tick()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s once the node list was right again", h.orders.balanceOf(7))
+	}
+}
+
+// One node on the right network that reports blocks which do not exist yet
+// must not carry the scanner past them: a deposit mined there later would
+// never be looked at.
+func TestOneNodeAheadOfTheChainCannotMoveTheScannerPastRealBlocks(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.a.set(func(n *fakeNode) { n.ahead = 5000 })
+	for range 3 {
+		h.later(5 * time.Second)
+	}
+	state, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if state.Cursor > h.chain.head {
+		t.Fatalf("cursor %d is past the real head %d", state.Cursor, h.chain.head)
+	}
+	// The deposit lands in a block the lying node claimed to have long ago.
+	h.pay(addr, "10")
+	h.confirm()
+	h.a.set(func(n *fakeNode) { n.ahead = 0 })
+	h.later(time.Minute)
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s: the deposit fell into blocks the scanner had skipped", h.orders.balanceOf(7))
+	}
+}
+
 func TestSecondNodeOutageDelaysCreditAndRaisesAlert(t *testing.T) {
 	h := newHarness(t)
 	addr := h.address(7)
-	h.b.set(func(n *fakeNode) { n.down = true })
 	h.pay(addr, "10")
+	h.tick() // seen
+	h.b.set(func(n *fakeNode) { n.down = true })
 	h.confirm()
 	h.later(16 * time.Minute)
 	if h.orders.count() != 0 {
@@ -456,6 +520,33 @@ func TestSecondNodeOutageDelaysCreditAndRaisesAlert(t *testing.T) {
 	h.later(3 * time.Minute)
 	if h.orders.balanceOf(7) != "66.50" {
 		t.Fatalf("balance %s after recovery", h.orders.balanceOf(7))
+	}
+}
+
+// With a single provider left, nothing is read as "scanned": the cursor
+// waits, the outage is reported, and the deposit is found when a second
+// provider is back.
+func TestOneProviderAloneDoesNotMoveTheScanner(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	before, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	h.b.set(func(n *fakeNode) { n.down = true })
+	h.pay(addr, "10")
+	h.confirm()
+	h.later(11 * time.Minute)
+	after, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if after.Cursor != before.Cursor || len(h.store.allDeposits()) != 0 {
+		t.Fatalf("scanned on one provider's word: cursor %d -> %d, deposits %d", before.Cursor, after.Cursor, len(h.store.allDeposits()))
+	}
+	alert := h.alerts.find("scan_outage:")
+	if alert == nil || !alert.Critical || !strings.Contains(strings.Join(alert.Lines, " "), "只有一家节点") {
+		t.Fatalf("want the outage reported with its reason, got %+v", alert)
+	}
+	h.b.set(func(n *fakeNode) { n.down = false })
+	h.later(3 * time.Minute)
+	h.tick()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s after the second provider came back", h.orders.balanceOf(7))
 	}
 }
 
@@ -561,9 +652,8 @@ func TestOrderFromAnEarlierAttemptKeepsItsAmount(t *testing.T) {
 	tx := h.pay(addr, "10")
 	// An earlier attempt created the order at 6.65 and then crashed before
 	// closing the deposit row. Meanwhile the admin changed the rate.
-	outTradeNo, code := depositIdentity(ChainBSC, tx, 3)
 	if _, err := h.orders.CreditDeposit(h.ctx(), CreditRequest{
-		UserID: 7, OutTradeNo: outTradeNo, RechargeCode: code,
+		UserID: 7, OutTradeNo: depositIdentity(ChainBSC, tx, 3),
 		CreditAmount: decimal.RequireFromString("66.5"), PaidAmount: decimal.RequireFromString("10"),
 	}); err != nil {
 		t.Fatal(err)
@@ -775,15 +865,26 @@ func TestNotConfiguredDoesNothing(t *testing.T) {
 func TestLaggingNodeDoesNotMakeTheScannerSkipBlocks(t *testing.T) {
 	h := newHarness(t)
 	addr := h.address(7)
+	// A third provider, so that two remain when one falls behind.
+	c := newFakeNode(t, h.chain)
+	h.updateConfig(func(cfg *Config) {
+		cc := cfg.Chains[ChainBSC]
+		cc.RPC = append(cc.RPC, c.url())
+		cfg.Chains[ChainBSC] = cc
+	})
 	h.tick()
 	// A (asked first) falls 60 blocks behind and would answer eth_getLogs
 	// with an incomplete list.
 	h.a.set(func(n *fakeNode) { n.lag = 60 })
+	asked := h.a.count("eth_getLogs")
 	h.pay(addr, "10")
 	h.chain.mine(30)
 	h.tick()
 	if len(h.store.allDeposits()) != 1 {
 		t.Fatal("the deposit was missed while one node lagged")
+	}
+	if h.a.count("eth_getLogs") != asked {
+		t.Fatal("asked the lagging node for logs")
 	}
 	state, _ := h.store.ChainState(h.ctx(), ChainBSC)
 	if state.Cursor != h.chain.head {
@@ -862,8 +963,13 @@ func TestRescanFindsADepositTheScannerPassed(t *testing.T) {
 	h.tick()
 	h.pay(addr, "10")
 	h.chain.mine(500)
-	// Pretend the scanner went past the block without seeing the transfer.
+	// Pretend the scanner went past the block without seeing the transfer,
+	// and so did the second look.
 	if err := h.store.SaveScanProgress(h.ctx(), ChainBSC, h.chain.head, h.chain.head); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if err := h.store.SaveSecondLook(h.ctx(), ChainBSC, st.Second, h.chain.head); err != nil {
 		t.Fatal(err)
 	}
 	h.tick()
@@ -884,6 +990,725 @@ func TestRescanFindsADepositTheScannerPassed(t *testing.T) {
 	}
 	if _, err := h.svc.Rescan(h.ctx(), "tron", 10); !errors.Is(err, ErrUnknownChain) {
 		t.Fatalf("want ErrUnknownChain, got %v", err)
+	}
+}
+
+// A rescan is a queue of its own: the cursor stays where it is, so a deposit
+// made while an old range is being re-read shows up as fast as ever.
+func TestRescanDoesNotHoldUpNewDeposits(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.tick()
+	h.chain.mine(5000)
+	h.tick()
+	before, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if before.Cursor != h.chain.head {
+		t.Fatalf("test setup: cursor %d, head %d", before.Cursor, h.chain.head)
+	}
+	from, err := h.svc.Rescan(h.ctx(), ChainBSC, 5000)
+	if err != nil || from != before.Cursor-5000 {
+		t.Fatalf("Rescan: %d %v", from, err)
+	}
+	queued, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if queued.Cursor != before.Cursor || queued.RescanFrom != from || queued.RescanTo != before.Cursor {
+		t.Fatalf("a rescan must leave the cursor alone: %+v", queued)
+	}
+
+	h.pay(addr, "10")
+	h.tick()
+	if len(h.store.allDeposits()) != 1 {
+		t.Fatal("a new deposit had to wait for the rescan")
+	}
+	st, err := h.svc.Status(h.ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var remaining uint64
+	for _, c := range st.Chains {
+		if c.Chain == ChainBSC {
+			remaining = c.RescanRemaining
+		}
+	}
+	if remaining == 0 || remaining >= 5001 {
+		t.Fatalf("the admin page should show the rescan under way, remaining %d", remaining)
+	}
+	h.confirm()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s while the rescan is running", h.orders.balanceOf(7))
+	}
+	for range 3 {
+		h.tick()
+	}
+	done, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if done.RescanTo != 0 || done.RescanFrom != 0 || done.Cursor != h.chain.head {
+		t.Fatalf("after the rescan: %+v (head %d)", done, h.chain.head)
+	}
+	if h.orders.count() != 1 {
+		t.Fatalf("the rescan credited again: %d orders", h.orders.count())
+	}
+}
+
+func TestRescanCanBeCancelled(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	h.tick()
+	h.chain.mine(5000)
+	h.tick()
+	if _, err := h.svc.Rescan(h.ctx(), ChainBSC, 5000); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.CancelRescan(h.ctx(), ChainBSC); err != nil {
+		t.Fatal(err)
+	}
+	if state, _ := h.store.ChainState(h.ctx(), ChainBSC); state.RescanTo != 0 || state.RescanFrom != 0 {
+		t.Fatalf("still queued: %+v", state)
+	}
+	if err := h.svc.CancelRescan(h.ctx(), "tron"); !errors.Is(err, ErrUnknownChain) {
+		t.Fatalf("want ErrUnknownChain, got %v", err)
+	}
+}
+
+// Free nodes often keep only recent logs. A rescan they cannot serve must
+// not look like a scanner outage, and must not get in the way of deposits.
+func TestRescanTheNodesCannotServeIsReportedAndHarmless(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.tick()
+	h.chain.mine(5000)
+	h.tick()
+	h.a.set(func(n *fakeNode) { n.logHistory = 1000 })
+	h.b.set(func(n *fakeNode) { n.logHistory = 1000 })
+	if _, err := h.svc.Rescan(h.ctx(), ChainBSC, 5000); err != nil {
+		t.Fatal(err)
+	}
+	h.pay(addr, "10")
+	h.confirm()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s: a failing rescan held a deposit up", h.orders.balanceOf(7))
+	}
+	for range 4 {
+		h.later(5 * time.Minute)
+	}
+	if h.alerts.find("scan_outage:") != nil {
+		t.Fatal("a failing rescan was reported as a scanner outage")
+	}
+	if alert := h.alerts.find("rescan_stuck:"); alert == nil || alert.Critical {
+		t.Fatalf("want a plain notice that the rescan is stuck, got %+v", alert)
+	}
+	if state, _ := h.store.ChainState(h.ctx(), ChainBSC); state.RescanTo == 0 || state.Cursor != h.chain.head {
+		t.Fatalf("state: %+v (head %d)", state, h.chain.head)
+	}
+}
+
+// After downtime the scanner has thousands of blocks to read. A node that
+// gives up half-way must not cost what was already read, and must not keep
+// deposits that were found from being confirmed.
+func TestCatchUpKeepsItsProgressWhenTheNodesGiveUp(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.chain.mine(3000) // the pool learns that these nodes accept long spans
+	h.tick()
+	start, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	h.pay(addr, "10") // early in the gap
+	h.chain.mine(3000)
+	// Both nodes stop answering eth_getLogs part-way through the gap. The
+	// scanner reads a whole step per request, so two steps get through.
+	h.a.set(func(n *fakeNode) { n.logLimited = true; n.logOKLeft = 2 })
+	h.b.set(func(n *fakeNode) { n.logLimited = true })
+
+	h.tick()
+	mid, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if mid.Cursor <= start.Cursor || mid.Cursor >= h.chain.head {
+		t.Fatalf("want part of the gap kept: cursor %d -> %d, head %d", start.Cursor, mid.Cursor, h.chain.head)
+	}
+	if want := start.Cursor + 2*scanStep.max; mid.Cursor != want {
+		t.Fatalf("two steps were read, so the cursor should be at %d, not %d", want, mid.Cursor)
+	}
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s: the deposit was found, so a failing scan must not keep it from being credited", h.orders.balanceOf(7))
+	}
+	h.a.set(func(n *fakeNode) { n.logLimited = false })
+	h.b.set(func(n *fakeNode) { n.logLimited = false })
+	h.later(3 * time.Minute)
+	h.tick()
+	if end, _ := h.store.ChainState(h.ctx(), ChainBSC); end.Cursor != h.chain.head {
+		t.Fatalf("cursor %d, head %d", end.Cursor, h.chain.head)
+	}
+	if h.orders.count() != 1 {
+		t.Fatalf("orders %d", h.orders.count())
+	}
+}
+
+// Enough confirmations are not enough: until two providers call the block
+// final it could still be replaced.
+func TestDepositWaitsUntilItsBlockIsFinal(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.a.set(func(n *fakeNode) { n.finalityLag = 100 })
+	h.b.set(func(n *fakeNode) { n.finalityLag = 100 })
+	h.pay(addr, "10")
+	h.confirm()
+	if h.orders.count() != 0 {
+		t.Fatal("credited a deposit in a block that is not final")
+	}
+	if d := h.onlyDeposit(); d.Status != StatusConfirming || !strings.Contains(d.LastError, "final") {
+		t.Fatalf("the row should say what it is waiting for: %q %q", d.Status, d.LastError)
+	}
+	h.a.set(func(n *fakeNode) { n.finalityLag = 2 })
+	h.tick()
+	if h.orders.count() != 0 {
+		t.Fatal("one provider calling the block final is one provider's word")
+	}
+	// A node that does not know the tag cannot vouch either.
+	h.b.set(func(n *fakeNode) { n.noFinality = true })
+	h.tick()
+	if h.orders.count() != 0 {
+		t.Fatal("a node without finality counted as a second witness")
+	}
+	h.b.set(func(n *fakeNode) { n.noFinality = false; n.finalityLag = 2 })
+	h.tick()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s once both call it final", h.orders.balanceOf(7))
+	}
+}
+
+// The chain is rewritten after a deposit was credited and the same
+// transaction lands in another block at another position. To the database that
+// is a new transfer; to the user it is the same money.
+func TestSameTransactionInAnotherBlockIsNotCreditedAgain(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	tx := h.pay(addr, "10")
+	h.confirm()
+	if h.orders.count() != 1 {
+		t.Fatalf("setup: orders %d", h.orders.count())
+	}
+	h.chain.reorg(h.onlyDeposit().BlockNumber)
+	h.chain.redeposit(tx, h.usdt.Contract, h.payer, addr, tokens(t, "10"))
+	h.chain.mu.Lock()
+	moved := &h.chain.logs[len(h.chain.logs)-1]
+	moved.LogIndex = "0x9"
+	h.chain.receipts[tx].Logs[0].LogIndex = "0x9"
+	h.chain.mu.Unlock()
+	h.confirm()
+	h.later(time.Minute)
+	if h.orders.count() != 1 || h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("credited twice: %d orders, balance %s", h.orders.count(), h.orders.balanceOf(7))
+	}
+	if alert := h.alerts.find("credited_elsewhere:"); alert == nil || !alert.Critical {
+		t.Fatalf("a chain rewritten after crediting must be reported, got %+v", alert)
+	}
+}
+
+// Thousands of transfers below the minimum cost their sender next to nothing.
+// They must not push other people's deposits back or use up node requests.
+func TestTinyTransfersDoNotDelayOtherDeposits(t *testing.T) {
+	h := newHarness(t)
+	noisy, honest := h.address(7), h.address(8)
+	for range 450 {
+		h.pay(noisy, "0.0001")
+	}
+	h.pay(honest, "10")
+	h.confirm()
+	if h.orders.balanceOf(8) != "66.50" {
+		t.Fatalf("balance %s: an honest deposit had to queue behind dust", h.orders.balanceOf(8))
+	}
+	if calls := h.a.count("eth_getTransactionReceipt") + h.b.count("eth_getTransactionReceipt"); calls > 4 {
+		t.Fatalf("%d receipt lookups for one creditable deposit", calls)
+	}
+	for _, d := range h.store.allDeposits() {
+		if d.UserID == 7 && d.Status != StatusBelowMin {
+			t.Fatalf("dust left as %q", d.Status)
+		}
+	}
+	if h.orders.count() != 1 {
+		t.Fatalf("orders %d", h.orders.count())
+	}
+}
+
+// eth_blockNumber and eth_getLogs of one URL can be answered by different
+// machines. If the second is far behind, its short answer looks complete and
+// the scanner moves on. With nobody else to ask, the same provider is asked
+// again some minutes later, when its backends have caught up.
+func TestDepositMissedByAStaleBackendIsFoundByItself(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.tick()
+	h.b.set(func(n *fakeNode) { n.logsOff = true })
+	h.a.set(func(n *fakeNode) { n.logLag = 200 })
+	h.pay(addr, "10")
+	h.run(90 * time.Second)
+	h.a.set(func(n *fakeNode) { n.logLag = 0 })
+	h.run(time.Minute)
+	if len(h.store.allDeposits()) != 0 {
+		t.Fatal("test setup: the deposit should be out of reach of the regular overlap")
+	}
+	h.run(7 * time.Minute)
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s", h.orders.balanceOf(7))
+	}
+	if h.alerts.find("scan_outage:") != nil {
+		t.Fatal("no outage happened")
+	}
+}
+
+// Someone who can write to the database swaps a user's deposit address for
+// their own. The page must not show it, on the first visit or on any later one.
+func TestEditedAddressRowIsNeverShownOrWatched(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	thief := mustAddr(t, "0x000000000000000000000000000000000000dEaD")
+	h.store.mu.Lock()
+	h.store.addresses[0].Address = thief
+	h.store.mu.Unlock()
+
+	info, err := h.svc.Info(h.ctx(), 7)
+	if err != nil || info.Available || info.Address != "" {
+		t.Fatalf("the page showed an edited address: %+v %v", info, err)
+	}
+	if _, err := h.svc.EnsureAddress(h.ctx(), 7); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+	if alert := h.alerts.find("address_mismatch:"); alert == nil || !alert.Critical {
+		t.Fatalf("want a critical alert, got %+v", alert)
+	}
+
+	// After a restart the row is not watched: money sent to an arbitrary
+	// address must not turn into this user's balance.
+	h.svc = New(Options{
+		Store: h.store, Settings: h.settings, Alerter: h.alerts, Orders: h.orders, Pins: h.pins,
+		Now: h.clock.Now, AllowPrivateRPC: true,
+	})
+	h.tick()
+	h.pay(thief, "10")
+	h.confirm()
+	if len(h.store.allDeposits()) != 0 || h.orders.count() != 0 {
+		t.Fatalf("credited a transfer into a foreign address: %d deposits, %d orders", len(h.store.allDeposits()), h.orders.count())
+	}
+}
+
+// --- nodes that misbehave politely ------------------------------------------
+
+// addNode appends another provider to the node list.
+func (h *harness) addNode() *fakeNode {
+	h.t.Helper()
+	n := newFakeNode(h.t, h.chain)
+	h.updateConfig(func(cfg *Config) {
+		cc := cfg.Chains[ChainBSC]
+		cc.RPC = append(cc.RPC, n.url())
+		cfg.Chains[ChainBSC] = cc
+	})
+	return n
+}
+
+// run lets the chain produce blocks at its real pace while the scanner makes
+// a pass every five seconds.
+func (h *harness) run(d time.Duration) {
+	h.t.Helper()
+	for range int(d / (5 * time.Second)) {
+		h.chain.mine(11)
+		h.later(5 * time.Second)
+	}
+}
+
+// A node that has stopped syncing still answers every question, with the same
+// block for ever. It must neither hold the scanner at that block nor go
+// unnoticed when there is nobody to replace it.
+func TestNodeThatStoppedSyncingDoesNotStopDeposits(t *testing.T) {
+	for _, which := range []string{"first", "second"} {
+		t.Run(which, func(t *testing.T) {
+			h := newHarness(t)
+			addr := h.address(7)
+			h.addNode()
+			h.tick()
+			stuck := h.b
+			if which == "first" {
+				stuck = h.a
+			}
+			stuck.set(func(n *fakeNode) { n.stoppedAt = h.chain.head })
+			h.pay(addr, "10")
+			h.run(time.Minute)
+			if h.orders.balanceOf(7) != "66.50" {
+				t.Fatalf("balance %s a minute later, with two healthy nodes", h.orders.balanceOf(7))
+			}
+			h.run(20 * time.Minute)
+			if a := h.alerts.find("scan_outage:"); a != nil {
+				t.Fatalf("two healthy nodes are left, nothing is out: %+v", a)
+			}
+		})
+	}
+}
+
+func TestStuckHeadWithNobodyToReplaceItIsReported(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.tick()
+	h.b.set(func(n *fakeNode) { n.stoppedAt = h.chain.head })
+	h.pay(addr, "10")
+	h.run(5 * time.Minute)
+	st, err := h.svc.Status(h.ctx())
+	if err != nil || !st.Chains[0].ScanStale {
+		t.Fatalf("the admin page still calls the scanner up to date: %+v %v", st.Chains, err)
+	}
+	h.run(10 * time.Minute)
+	if h.orders.count() != 0 {
+		t.Fatal("credited with a single provider that has the block")
+	}
+	alert := h.alerts.find("scan_outage:")
+	if alert == nil || !alert.Critical || !strings.Contains(strings.Join(alert.Lines, " "), "没有变化") {
+		t.Fatalf("a head that does not move must be reported, got %+v", alert)
+	}
+	h.b.set(func(n *fakeNode) { n.stoppedAt = 0 })
+	h.run(time.Minute)
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s after the node recovered", h.orders.balanceOf(7))
+	}
+	if st, err = h.svc.Status(h.ctx()); err != nil || st.Chains[0].ScanStale {
+		t.Fatalf("still stale after recovery: %+v %v", st.Chains, err)
+	}
+}
+
+// Nodes that keep recent logs only cannot serve the look back for a new
+// address. That is that address's (small) problem, not everybody else's.
+func TestNewAddressCannotStopTheScanForOthers(t *testing.T) {
+	h := newHarness(t)
+	old := h.address(7)
+	h.chain.mine(3000)
+	h.tick()
+	h.a.set(func(n *fakeNode) { n.logHistory = 250 })
+	h.b.set(func(n *fakeNode) { n.logHistory = 250 })
+	newcomer := h.address(8)
+	h.pay(old, "10")
+	h.run(time.Minute)
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s: somebody else asking for an address stopped the scan", h.orders.balanceOf(7))
+	}
+	h.pay(newcomer, "10")
+	h.run(15 * time.Minute)
+	if h.orders.balanceOf(8) != "66.50" {
+		t.Fatalf("newcomer's balance %s", h.orders.balanceOf(8))
+	}
+	if a := h.alerts.find("scan_outage:"); a != nil {
+		t.Fatalf("the scan was fine all along: %+v", a)
+	}
+}
+
+// An address is issued, and paid, while a pass that does not know it is
+// running. The deposit must not be passed over.
+func TestDepositIntoAnAddressIssuedDuringAPass(t *testing.T) {
+	h := newHarness(t)
+	h.address(6)
+	h.tick()
+	h.store.afterAddressLoad = func() {
+		h.pay(h.address(7), "10")
+		h.chain.mine(60)
+	}
+	h.tick()
+	h.confirm()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s", h.orders.balanceOf(7))
+	}
+}
+
+// Two instances issue addresses at the same moment, and the row with the
+// lower id becomes visible after the other one.
+func TestAddressRowThatBecomesVisibleLate(t *testing.T) {
+	h := newHarness(t)
+	early, late := h.address(7), h.address(8)
+	h.store.mu.Lock()
+	rows := h.store.addresses
+	h.store.addresses = rows[1:]
+	h.store.mu.Unlock()
+	h.tick()
+	h.store.mu.Lock()
+	h.store.addresses = rows
+	h.store.mu.Unlock()
+	h.tick()
+	h.pay(early, "10")
+	h.pay(late, "20")
+	h.confirm()
+	if h.orders.balanceOf(7) != "66.50" || h.orders.balanceOf(8) != "133.00" {
+		t.Fatalf("balances %s and %s", h.orders.balanceOf(7), h.orders.balanceOf(8))
+	}
+}
+
+// The preferred node's log index has stopped while its block number moves on:
+// its short answers look complete. Asking it again would not help, so the
+// second look goes to somebody else. The others are what the default list has
+// to offer: short history, no logs at all, few addresses per query.
+func TestSecondLookAsksAnotherProvider(t *testing.T) {
+	h := newHarness(t)
+	var addr Address
+	for user := int64(1); user <= 60; user++ {
+		addr = h.address(user)
+	}
+	h.b.set(func(n *fakeNode) { n.logHistory = 250 })
+	h.addNode().set(func(n *fakeNode) { n.logsOff = true })
+	h.addNode().set(func(n *fakeNode) { n.maxRecipients = 10 })
+	h.run(3 * time.Minute)
+	h.a.set(func(n *fakeNode) { n.logsStoppedAt = h.chain.head })
+	h.pay(addr, "10")
+	h.run(30 * time.Second)
+	if len(h.store.allDeposits()) != 0 {
+		t.Fatal("test setup: the preferred node should have hidden the deposit")
+	}
+	h.run(75 * time.Second)
+	if h.orders.balanceOf(60) != "66.50" {
+		t.Fatalf("balance %s: the second look did not find it", h.orders.balanceOf(60))
+	}
+}
+
+// A second look that fails is taken a little later instead of leaving a hole.
+func TestSecondLookIsRetried(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.tick()
+	h.a.set(func(n *fakeNode) { n.logsStoppedAt = h.chain.head })
+	h.b.set(func(n *fakeNode) { n.logsOff = true })
+	h.pay(addr, "10")
+	h.run(3 * time.Minute)
+	if len(h.store.allDeposits()) != 0 {
+		t.Fatal("test setup: found too early")
+	}
+	if n := h.b.count("eth_getLogs"); n > 6 {
+		t.Fatalf("a node that cannot help was asked %d times in three minutes", n)
+	}
+	h.b.set(func(n *fakeNode) { n.logsOff = false })
+	h.run(secondLookRetry + 10*time.Second)
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s", h.orders.balanceOf(7))
+	}
+}
+
+// The second look reads every block once, in batches, and nothing more.
+func TestSecondLookCostsLittle(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	h.run(time.Minute)
+	before, head := h.b.count("eth_getLogs"), h.chain.head
+	h.run(10 * time.Minute)
+	queries, blocks := h.b.count("eth_getLogs")-before, h.chain.head-head
+	if most := int(blocks/secondLookBatch) + 5; queries == 0 || queries > most {
+		t.Fatalf("%d queries for %d blocks, want at most %d", queries, blocks, most)
+	}
+	st, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if behind := h.chain.head - st.Second; behind > secondLookDelay+secondLookBatch+22 {
+		t.Fatalf("the second look is %d blocks behind", behind)
+	}
+}
+
+// After hours of downtime the second look does not work through all of it.
+func TestSecondLookSkipsOldBlocks(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	h.run(time.Minute)
+	read := func() (blocks uint64) {
+		for _, n := range []*fakeNode{h.a, h.b} {
+			n.set(func(n *fakeNode) {
+				for _, span := range n.logSpans {
+					blocks += span
+				}
+			})
+		}
+		return blocks
+	}
+	before := read()
+	h.chain.mine(5500)
+	for range 3 {
+		h.later(5 * time.Second)
+	}
+	if st, _ := h.store.ChainState(h.ctx(), ChainBSC); h.chain.head-st.Second > secondLookDelay+secondLookBatch {
+		t.Fatalf("second look at %d, head %d", st.Second, h.chain.head)
+	}
+	if n := read() - before; n > 5500+2*secondLookAnyone {
+		t.Fatalf("read %d blocks to catch up with 5500", n)
+	}
+}
+
+// A node that never finishes a query over many blocks, instead of refusing
+// it, is asked for fewer. With the others gone it has to carry a catch-up.
+func TestCatchUpWithANodeThatChokesOnLongSpans(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.run(time.Minute)
+	h.a.set(func(n *fakeNode) { n.logsOff = true })
+	h.b.set(func(n *fakeNode) { n.chokesAbove = 200 })
+	h.svc.mu.Lock()
+	h.svc.pools[ChainBSC].client.Timeout = 150 * time.Millisecond
+	h.svc.mu.Unlock()
+	h.chain.mine(2000)
+	h.pay(addr, "10")
+	h.chain.mine(2000)
+	h.run(2 * time.Minute)
+	if st, _ := h.store.ChainState(h.ctx(), ChainBSC); h.chain.head-st.Cursor > maxHeadSpread {
+		t.Fatalf("still at block %d of %d", st.Cursor, h.chain.head)
+	}
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s", h.orders.balanceOf(7))
+	}
+}
+
+// A scanner that works but cannot keep up is as bad for users as one that
+// has stopped, and has to be reported like one.
+func TestScannerThatCannotKeepUpIsReported(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	h.tick()
+	for range 13 {
+		h.chain.mine(maxBlocksPerTick + 500)
+		h.later(time.Minute)
+	}
+	alert := h.alerts.find("scan_outage:")
+	if alert == nil || !strings.Contains(strings.Join(alert.Lines, " "), "落后") {
+		t.Fatalf("want an alert about the lag, got %+v", alert)
+	}
+	if st, err := h.svc.Status(h.ctx()); err != nil || !st.Chains[0].ScanStale {
+		t.Fatalf("the admin page calls this up to date: %+v %v", st.Chains, err)
+	}
+}
+
+// The contract check passes on one node's answer; scanning takes two. An
+// address must not be handed out before the scanner knows where it stands.
+func TestNoAddressBeforeTheScannerHasAPosition(t *testing.T) {
+	h := newHarness(t)
+	h.store = newMemStore(h.clock.Now)
+	h.svc = New(Options{
+		Store: h.store, Settings: h.settings, Alerter: h.alerts, Orders: h.orders, Pins: h.pins,
+		Now: h.clock.Now, AllowPrivateRPC: true,
+	})
+	h.b.set(func(n *fakeNode) { n.down = true })
+	h.tick()
+	if st, _ := h.store.ChainState(h.ctx(), ChainBSC); st == nil || !parseHubStatus(st.HubStatus).Verified {
+		t.Fatal("test setup: the contract check should have passed")
+	}
+	if _, err := h.svc.EnsureAddress(h.ctx(), 7); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("handed out an address nobody watches yet: %v", err)
+	}
+	h.b.set(func(n *fakeNode) { n.down = false })
+	h.later(time.Minute)
+	h.pay(h.address(7), "10")
+	h.confirm()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s", h.orders.balanceOf(7))
+	}
+}
+
+// With slow nodes and short spans one full segment can take longer than a
+// pass. The scanner takes smaller steps then, and deposits already found are
+// credited meanwhile.
+func TestScannerTakesSmallerStepsWhenASegmentDoesNotFit(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	h.pay(addr, "10")
+	h.tick()
+	if len(h.store.allDeposits()) != 1 || h.orders.count() != 0 {
+		t.Fatal("test setup: the deposit should be known and unconfirmed")
+	}
+	h.chain.mine(700)
+	last := h.pay(addr, "20")
+	slow := func(n *fakeNode) { n.maxRange, n.delay = 25, 30*time.Millisecond }
+	h.a.set(slow)
+	h.b.set(slow)
+	pass := func() {
+		h.clock.Advance(5 * time.Second)
+		// 200 ms for reading blocks: seven queries of 25 blocks at best.
+		ctx, cancel := context.WithTimeout(context.Background(), scanReserve+200*time.Millisecond)
+		defer cancel()
+		cfg, _ := h.svc.config(ctx)
+		h.svc.RunOnce(ctx, cfg)
+	}
+	pass()
+	if h.orders.balanceOf(7) != "66.50" {
+		t.Fatalf("balance %s: a catch-up kept a known deposit waiting", h.orders.balanceOf(7))
+	}
+	if st, _ := h.store.ChainState(h.ctx(), ChainBSC); st.Cursor == h.chain.head {
+		t.Fatal("the catch-up ran into the time reserved for confirming and forwarding")
+	}
+	for range 40 {
+		pass()
+	}
+	h.a.set(func(n *fakeNode) { n.delay = 0 })
+	h.b.set(func(n *fakeNode) { n.delay = 0 })
+	st, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if st.Cursor != h.chain.head {
+		t.Fatalf("still at block %d of %d", st.Cursor, h.chain.head)
+	}
+	h.confirm()
+	if h.orders.balanceOf(7) != "199.50" {
+		t.Fatalf("balance %s, tx %s not credited", h.orders.balanceOf(7), last.Hex())
+	}
+}
+
+// A rescan that gets on, if slowly, is not stuck.
+func TestSlowRescanIsNotReportedAsStuck(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	for range 12 {
+		h.chain.mine(5000)
+		h.tick()
+	}
+	if _, err := h.svc.Rescan(h.ctx(), ChainBSC, 60_000); err != nil {
+		t.Fatal(err)
+	}
+	h.b.set(func(n *fakeNode) { n.logsOff = true })
+	for range 25 {
+		h.a.set(func(n *fakeNode) { n.logLimited, n.logOKLeft = true, 3 })
+		h.chain.mine(1)
+		h.later(time.Minute)
+	}
+	st, _ := h.store.ChainState(h.ctx(), ChainBSC)
+	if st.RescanTo == 0 || st.RescanFrom >= st.RescanTo {
+		t.Fatal("test setup: the rescan should still be running")
+	}
+	if a := h.alerts.find("rescan_stuck:"); a != nil {
+		t.Fatalf("it moved on every pass: %+v", a)
+	}
+}
+
+// The lookup by hash must not accept an edited address row either.
+func TestLookupDoesNotAcceptAnEditedAddressRow(t *testing.T) {
+	h := newHarness(t)
+	h.address(7)
+	thief := mustAddr(t, "0x000000000000000000000000000000000000dEaD")
+	h.store.mu.Lock()
+	h.store.addresses[0].Address = thief
+	h.store.mu.Unlock()
+	tx := h.pay(thief, "10")
+	if _, err := h.svc.LookupTx(h.ctx(), 7, tx.Hex()); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("user lookup: %v", err)
+	}
+	if res, err := h.svc.AdminLookupTx(h.ctx(), tx.Hex()); err != nil || res.Status != LookupNoTransfer {
+		t.Fatalf("admin lookup: %+v %v", res, err)
+	}
+	h.confirm()
+	if len(h.store.allDeposits()) != 0 || h.orders.count() != 0 {
+		t.Fatal("a transfer to an address that is not ours was recorded")
+	}
+}
+
+// --- issuing addresses ------------------------------------------------------
+
+func TestNewAddressesAreCappedPerDay(t *testing.T) {
+	h := newHarness(t, withConfig(func(c *Config) { c.AddressDailyLimit = 3 }))
+	first := h.address(1)
+	h.address(2)
+	h.address(3)
+	if _, err := h.svc.EnsureAddress(h.ctx(), 4); !errors.Is(err, ErrAddressLimit) {
+		t.Fatalf("want ErrAddressLimit for the fourth new address of the day, got %v", err)
+	}
+	if alert := h.alerts.find("address_limit:"); alert == nil || !alert.Critical {
+		t.Fatalf("hitting the cap must be reported, got %+v", alert)
+	}
+	// Someone who has an address keeps getting it.
+	if again := h.address(1); again != first {
+		t.Fatalf("address of user 1 changed from %s to %s", first.Hex(), again.Hex())
+	}
+	if total := len(h.store.addresses); total != 3 {
+		t.Fatalf("%d addresses issued with a cap of 3", total)
+	}
+	h.later(24*time.Hour + time.Minute) // the pass repeats the hub self-check
+	if _, err := h.svc.EnsureAddress(h.ctx(), 4); err != nil {
+		t.Fatalf("a day later: %v", err)
 	}
 }
 
@@ -978,6 +1803,28 @@ func TestAdminLookupTxFindsAnyUsersDeposit(t *testing.T) {
 	}
 }
 
+// Lookups share the free nodes with the scanner, so many accounts together
+// are limited as well as each one.
+func TestLookupsAreLimitedAcrossUsers(t *testing.T) {
+	h := newHarness(t)
+	hash := Keccak256([]byte("nothing")).Hex()
+	served := 0
+	for user := int64(100); user < 100+2*verifyPerMinuteAll; user++ {
+		if _, err := h.svc.LookupTx(h.ctx(), user, hash); err == nil {
+			served++
+		} else if !errors.Is(err, ErrRateLimited) {
+			t.Fatal(err)
+		}
+	}
+	if served != verifyPerMinuteAll {
+		t.Fatalf("served %d lookups in a minute, want %d", served, verifyPerMinuteAll)
+	}
+	h.clock.Advance(time.Minute + time.Second)
+	if _, err := h.svc.LookupTx(h.ctx(), 500, hash); err != nil {
+		t.Fatalf("a minute later: %v", err)
+	}
+}
+
 func TestLookupTxSaysSoWhenNoNodeAnswers(t *testing.T) {
 	h := newHarness(t)
 	h.address(7)
@@ -995,6 +1842,14 @@ func TestLookupTxSaysSoWhenNoNodeAnswers(t *testing.T) {
 	res, err := h.svc.LookupTx(h.ctx(), 7, tx.Hex())
 	if err != nil || res.Status != LookupFound || len(res.Deposits) != 1 {
 		t.Fatalf("after a node came back: %+v %v", res, err)
+	}
+	// And one working node saying "never heard of it" is an answer: the user
+	// pasted a hash from another network and should be told so, not told to
+	// try again later.
+	unknown := Keccak256([]byte("a hash from some other chain"))
+	res, err = h.svc.LookupTx(h.ctx(), 7, unknown.Hex())
+	if err != nil || res.Status != LookupNotFound {
+		t.Fatalf("unknown hash with one node down: %+v %v", res, err)
 	}
 }
 

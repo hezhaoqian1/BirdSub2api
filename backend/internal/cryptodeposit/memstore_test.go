@@ -22,9 +22,11 @@ type memStore struct {
 	nextID    int64
 	addresses []AddressRow
 	deposits  []*Deposit
-	sweeps    []*Sweep
-	states    map[string]*ChainState
-	emails    map[int64]string
+	// afterAddressLoad runs once, right after the next load of the watch list.
+	afterAddressLoad func()
+	sweeps           []*Sweep
+	states           map[string]*ChainState
+	emails           map[int64]string
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -62,12 +64,17 @@ func (m *memStore) AllocateAddress(ctx context.Context, userID int64, hub Addres
 
 func (m *memStore) AddressesAfter(_ context.Context, afterID int64, limit int) ([]AddressRow, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	var out []AddressRow
 	for _, a := range m.addresses {
 		if a.ID > afterID && len(out) < limit {
 			out = append(out, a)
 		}
+	}
+	hook := m.afterAddressLoad
+	m.afterAddressLoad = nil
+	m.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	return out, nil
 }
@@ -314,7 +321,7 @@ func (m *memStore) TouchSweep(_ context.Context, id int64, note string) error {
 	return nil
 }
 
-func (m *memStore) SweepCandidates(_ context.Context, chain string, hub Address, failedSince time.Time, limit int) ([]SweepCandidate, error) {
+func (m *memStore) SweepCandidates(_ context.Context, chain string, hub Address, failedSince, refusedSince time.Time, limit int) ([]SweepCandidate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	type key struct{ addr, token Address }
@@ -334,16 +341,17 @@ func (m *memStore) SweepCandidates(_ context.Context, chain string, hub Address,
 		}
 		backoff := false
 		for _, s := range m.sweeps {
-			if s.Chain == chain && s.Address == d.To && s.TokenContract == d.TokenContract && s.Status == SweepFailed && s.UpdatedAt.After(failedSince) {
-				backoff = true
+			if s.Chain == chain && s.Address == d.To && s.TokenContract == d.TokenContract && s.Status == SweepFailed {
+				since := failedSince
+				if strings.HasPrefix(s.Error, sweepRefusedNote) {
+					since = refusedSince
+				}
+				backoff = backoff || s.UpdatedAt.After(since)
 			}
-		}
-		if backoff {
-			continue
 		}
 		k := key{d.To, d.TokenContract}
 		if sums[k] == nil {
-			sums[k] = &SweepCandidate{Address: d.To, Index: owner.Index, Hub: owner.Hub, TokenSymbol: d.TokenSymbol, TokenContract: d.TokenContract}
+			sums[k] = &SweepCandidate{Address: d.To, Index: owner.Index, Hub: owner.Hub, TokenSymbol: d.TokenSymbol, TokenContract: d.TokenContract, BackingOff: backoff}
 		}
 		sums[k].Pending = sums[k].Pending.Add(d.Amount)
 	}
@@ -352,6 +360,9 @@ func (m *memStore) SweepCandidates(_ context.Context, chain string, hub Address,
 		out = append(out, *c)
 	}
 	sort.Slice(out, func(i, j int) bool {
+		if out[i].BackingOff != out[j].BackingOff {
+			return out[j].BackingOff
+		}
 		if !out[i].Pending.Equal(out[j].Pending) {
 			return out[i].Pending.GreaterThan(out[j].Pending)
 		}
@@ -422,7 +433,19 @@ func (m *memStore) SaveScanProgress(_ context.Context, chain string, cursor, hea
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.state(chain)
+	if head > s.Head {
+		s.HeadMovedAt = m.now()
+	}
 	s.Cursor, s.Head, s.UpdatedAt = cursor, head, m.now()
+	return nil
+}
+
+func (m *memStore) SaveSecondLook(_ context.Context, chain string, from, to uint64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.state(chain); s.Second == from {
+		s.Second = to
+	}
 	return nil
 }
 
@@ -434,13 +457,56 @@ func (m *memStore) SaveHubStatus(_ context.Context, chain, hubStatusJSON string,
 	return nil
 }
 
-func (m *memStore) RewindCursor(_ context.Context, chain string, cursor uint64) error {
+func (m *memStore) RequestRescan(_ context.Context, chain string, from, to uint64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s, ok := m.states[chain]; ok && s.Cursor > cursor {
-		s.Cursor = cursor
+	s, ok := m.states[chain]
+	if !ok {
+		return nil
+	}
+	if s.RescanTo == 0 {
+		s.RescanFrom = from
+	} else {
+		s.RescanFrom = min(s.RescanFrom, from)
+	}
+	s.RescanTo = max(s.RescanTo, to)
+	return nil
+}
+
+func (m *memStore) AdvanceRescan(_ context.Context, chain string, from, next uint64) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.states[chain]
+	if !ok || s.RescanTo == 0 || s.RescanFrom != from {
+		return false, nil
+	}
+	if next > s.RescanTo {
+		s.RescanFrom, s.RescanTo = 0, 0
+	} else {
+		s.RescanFrom = next
+	}
+	return true, nil
+}
+
+func (m *memStore) ClearRescan(_ context.Context, chain string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s, ok := m.states[chain]; ok {
+		s.RescanFrom, s.RescanTo = 0, 0
 	}
 	return nil
+}
+
+func (m *memStore) CountAddressesSince(_ context.Context, since time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, a := range m.addresses {
+		if !a.CreatedAt.Before(since) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 // Test accessors.
@@ -463,4 +529,28 @@ func (m *memStore) allSweeps() []Sweep {
 		out = append(out, *s)
 	}
 	return out
+}
+
+func (m *memStore) CloseBelowMinimum(_ context.Context, chain string, min decimal.Decimal, upToBlock uint64, note string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, d := range m.deposits {
+		if d.Chain == chain && d.Status == StatusConfirming && d.Amount.LessThan(min) && d.BlockNumber <= upToBlock {
+			d.Status, d.LastError = StatusBelowMin, note
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (m *memStore) CreditedInAnotherBlock(_ context.Context, chain string, txHash, blockHash Hash) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.deposits {
+		if d.Chain == chain && d.TxHash == txHash && d.Status == StatusCredited && d.BlockHash != blockHash {
+			return true, nil
+		}
+	}
+	return false, nil
 }

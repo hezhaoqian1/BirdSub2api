@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
 )
@@ -45,6 +47,7 @@ type fakeChain struct {
 	pending      [][]byte
 	broadcast    [][]byte
 	revertSweeps bool
+	refuseSends  bool // every node refuses to take a transaction
 }
 
 func newFakeChain(hub, treasury, owner Address, initCodeHash Hash) *fakeChain {
@@ -332,9 +335,37 @@ type fakeNode struct {
 	chain  *fakeChain
 	server *httptest.Server
 
-	mu       sync.Mutex
-	down     bool
-	lag      uint64 // how many blocks behind the real head this node is
+	mu   sync.Mutex
+	down bool
+	lag  uint64 // how many blocks behind the real head this node is
+	// stoppedAt makes the node stop syncing at this block: it keeps answering,
+	// with the same head for ever. logsStoppedAt and finalStoppedAt do the
+	// same to its log index and its finalized block only.
+	stoppedAt, logsStoppedAt, finalStoppedAt uint64
+	delay                                    time.Duration // how long eth_getLogs takes
+	chokesAbove                              uint64        // eth_getLogs over more blocks than this never finishes
+	losesAnswers                             bool          // broadcasts are carried out, the answer is lost
+	// ahead makes the node claim this many blocks that do not exist yet (a
+	// node on a fork or another network, or one that simply lies).
+	ahead uint64
+	// logLimited makes eth_getLogs answer "rate limit exceeded" once
+	// logOKLeft more calls have been served.
+	logLimited bool
+	logOKLeft  int
+	// logLag makes eth_getLogs answer from a backend that is this many blocks
+	// behind the reported head, silently.
+	logLag uint64
+	// finalityLag is how many blocks behind its head this node's finalized
+	// block is; noFinality makes it refuse the tag.
+	finalityLag uint64
+	noFinality  bool
+	// logHistory makes the node refuse eth_getLogs for blocks older than this
+	// many blocks behind its head, as nodes without full history do.
+	logHistory uint64
+	// stateLag reproduces a load-balanced endpoint: eth_blockNumber is
+	// answered by an up-to-date backend, contract state by one that is this
+	// many blocks behind and has not seen recent transfers.
+	stateLag uint64
 	maxRange uint64 // refuse eth_getLogs spans wider than this (0 = no limit)
 	// maxRecipients / logsOff reproduce what free nodes do: cap the address
 	// list of one eth_getLogs, or refuse the method altogether.
@@ -392,13 +423,25 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	n.mu.Lock()
 	n.calls[req.Method]++
 	n.userAgents[r.UserAgent()] = true
-	down := n.down
+	down, delay := n.down, n.delay
+	loseAnswer := n.losesAnswers && req.Method == "eth_sendRawTransaction"
 	n.mu.Unlock()
+	if delay > 0 && req.Method == "eth_getLogs" {
+		time.Sleep(delay)
+	}
 	if down {
 		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	result, err := n.handle(req.Method, req.Params)
+	if errors.Is(err, errChokes) {
+		<-r.Context().Done()
+		return
+	}
+	if loseAnswer {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		code := -32000
@@ -411,6 +454,8 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
 }
+
+var errChokes = errors.New("still working on it")
 
 func word(h Hash) string { return h.Hex() }
 
@@ -428,7 +473,10 @@ func (n *fakeNode) handle(method string, params []json.RawMessage) (any, error) 
 	defer c.mu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	head := saturatingSub(c.head, n.lag)
+	head := saturatingSub(c.head, n.lag) + n.ahead
+	if n.stoppedAt > 0 {
+		head = min(head, n.stoppedAt)
+	}
 
 	str := func(i int) string {
 		var s string
@@ -445,6 +493,18 @@ func (n *fakeNode) handle(method string, params []json.RawMessage) (any, error) 
 		return HexUint64(c.chainID), nil
 	case "eth_blockNumber":
 		return HexUint64(head), nil
+	case "eth_getBlockByNumber":
+		if str(0) != "finalized" {
+			return nil, errors.New("the fake node only serves the finalized block")
+		}
+		if n.noFinality {
+			return nil, &fakeRPCError{code: -39001, msg: "Unknown block"}
+		}
+		final := saturatingSub(head, n.finalityLag)
+		if n.finalStoppedAt > 0 {
+			final = min(final, n.finalStoppedAt)
+		}
+		return map[string]any{"number": HexUint64(final)}, nil
 	case "eth_gasPrice":
 		return HexUint64(c.gasPrice.Uint64()), nil
 	case "eth_getBalance":
@@ -495,7 +555,21 @@ func (n *fakeNode) handle(method string, params []json.RawMessage) (any, error) 
 			}
 			return HexUint64(c.gasEstimate), nil
 		}
-		return n.ethCall(to, data)
+		// The state this node can answer for. Asked about a block it has not
+		// got, a real node says so; asked about "latest", it silently answers
+		// from whatever it has.
+		view := saturatingSub(head, n.stateLag)
+		if tag := str(1); strings.HasPrefix(tag, "0x") {
+			want, err := ParseHexUint64(tag)
+			if err != nil {
+				return nil, err
+			}
+			if want > view {
+				return nil, &fakeRPCError{code: -32000, msg: "header not found"}
+			}
+			view = want
+		}
+		return n.ethCall(to, data, view)
 	case "eth_sendRawTransaction":
 		raw, err := ParseHexBytes(str(0))
 		if err != nil {
@@ -504,6 +578,9 @@ func (n *fakeNode) handle(method string, params []json.RawMessage) (any, error) 
 		tx, err := decodeSignedTx(raw, c.chainID)
 		if err != nil {
 			return nil, err
+		}
+		if c.refuseSends {
+			return nil, errors.New("transaction underpriced")
 		}
 		for _, p := range c.broadcast {
 			if string(p) == string(raw) {
@@ -531,7 +608,7 @@ func (n *fakeNode) handle(method string, params []json.RawMessage) (any, error) 
 	return nil, &fakeRPCError{code: -32601, msg: "the method " + method + " does not exist"}
 }
 
-func (n *fakeNode) ethCall(to Address, data []byte) (any, error) {
+func (n *fakeNode) ethCall(to Address, data []byte, view uint64) (any, error) {
 	c := n.chain
 	if len(data) < 4 {
 		return "0x", nil
@@ -563,8 +640,26 @@ func (n *fakeNode) ethCall(to Address, data []byte) (any, error) {
 	}
 	if sel == selBalanceOf {
 		holder, _ := WordAddress(arg())
+		bal := new(big.Int).Set(c.balance(to, holder))
+		// Transfers in blocks after `view` have not happened yet as far as
+		// this answer is concerned.
+		for _, lg := range c.logs {
+			block, _ := ParseHexUint64(lg.BlockNumber)
+			emitter, _ := ParseAddress(lg.Address)
+			if block <= view || emitter != to || len(lg.Topics) != 3 {
+				continue
+			}
+			if recipient, err := ParseHash(lg.Topics[2]); err == nil && recipient == AddressWord(holder) {
+				if amount, err := ParseHexBytes(lg.Data); err == nil {
+					bal.Sub(bal, new(big.Int).SetBytes(amount))
+				}
+			}
+		}
+		if bal.Sign() < 0 {
+			bal.SetInt64(0)
+		}
 		var out Hash
-		c.balance(to, holder).FillBytes(out[:])
+		bal.FillBytes(out[:])
 		return word(out), nil
 	}
 	return "0x", nil
@@ -586,6 +681,18 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 	}
 	span := to - from + 1
 	n.logSpans = append(n.logSpans, span)
+	if n.logLimited {
+		if n.logOKLeft == 0 {
+			return nil, &fakeRPCError{code: -32005, msg: "rate limit exceeded, slow down"}
+		}
+		n.logOKLeft--
+	}
+	if n.chokesAbove > 0 && span > n.chokesAbove {
+		return nil, errChokes
+	}
+	if n.logHistory > 0 && from+n.logHistory < head {
+		return nil, &fakeRPCError{code: -32000, msg: "history has been pruned for this block"}
+	}
 	if n.logsOff {
 		return nil, errors.New("limit exceeded")
 	}
@@ -605,11 +712,15 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 	for _, r := range recipients {
 		wanted[r] = true
 	}
+	indexed := saturatingSub(head, n.logLag)
+	if n.logsStoppedAt > 0 {
+		indexed = min(indexed, n.logsStoppedAt)
+	}
 	out := []RPCLog{}
 	// A lagging node silently answers with what it has: the dangerous case.
 	for _, lg := range append(append([]RPCLog(nil), c.logs...), n.forgedLogs...) {
 		block, _ := ParseHexUint64(lg.BlockNumber)
-		if block < from || block > to || block > head || lg.Address != f.Address {
+		if block < from || block > to || block > indexed || lg.Address != f.Address {
 			continue
 		}
 		if len(lg.Topics) != 3 || lg.Topics[0] != topic0 || !wanted[lg.Topics[2]] {

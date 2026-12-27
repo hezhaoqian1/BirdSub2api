@@ -88,6 +88,7 @@ export default {
       CRYPTO_DEPOSIT_BAD_TX_HASH: '这不是一个有效的交易哈希',
       CRYPTO_DEPOSIT_UNKNOWN_CHAIN: '不支持的网络',
       CRYPTO_DEPOSIT_NODES_BUSY: '链上节点暂时没有响应，请稍后再试',
+      CRYPTO_DEPOSIT_ADDRESS_LIMIT: '今天新开的充值地址已经发完了，请明天再试或联系客服',
       CRYPTO_DEPOSIT_ERROR: 'USDT 充值服务出错了，请稍后再试'
     },
     admin: {
@@ -129,6 +130,7 @@ export default {
         scanStale: '扫描停滞',
         scanIdle: '尚未开始',
         scanAt: '已扫到区块 {cursor}，落后 {lag} 块',
+        rescanning: '重扫中，还剩 {count} 块',
         scannedAt: '最近扫描 {time}',
         confirming: '{count} 笔等待确认'
       },
@@ -203,6 +205,8 @@ export default {
         minDepositHint: '低于这个金额的转账不入账',
         scanInterval: '扫描间隔（秒）',
         scanIntervalHint: '3–300，默认 5',
+        addressLimit: '每天最多新开地址数',
+        addressLimitHint: '防止批量注册刷地址，已有地址的用户不受影响，默认 300',
         network: '网络',
         confirmations: '入账所需确认数',
         confirmationsHint: '默认 {count}，越大越稳但到账越慢',
@@ -211,7 +215,7 @@ export default {
         rpc: '节点地址（每行一个）',
         rpcDefault: '恢复默认',
         rpcTest: '测试节点',
-        rpcHint: '至少要有两家不同服务商的节点：一笔充值要两家都确认才入账，单独一家说了不算。排在前面的优先使用。',
+        rpcHint: '至少要有两家不同服务商的节点，建议三家以上：一笔充值要两家都确认才入账，多出来的用来顶替出问题的那家。排在前面的优先使用。',
         rpcOk: '正常',
         rpcFail: '失败',
         rpcCanScan: '可扫描',
@@ -235,10 +239,13 @@ export default {
         lowGasHint: '归集钱包余额低于这个数时推送提醒',
         saved: '设置已保存',
         rescan: '重新扫描',
-        rescanHint: '怀疑漏了充值时，让系统把最近一段区块再扫一遍。已入账的不会重复入账。',
+        rescanHint: '怀疑漏了充值时，让系统把最近一段区块再扫一遍。已入账的不会重复入账，重扫期间新充值照常到账。',
         rescanUnit: '个区块',
         rescanButton: '开始重扫',
-        rescanDone: '已安排，从区块 {block} 开始重扫'
+        rescanDone: '已安排，从区块 {block} 开始重扫',
+        rescanRunning: '正在重扫，还剩 {count} 个区块',
+        rescanCancel: '取消重扫',
+        rescanCancelled: '已取消重扫'
       }
     }
   }

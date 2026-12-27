@@ -257,3 +257,26 @@ func TestLoadPins(t *testing.T) {
 		t.Fatal("accepted the treasury's own key as the hot operator key")
 	}
 }
+
+func TestAddressDailyLimitIsValidated(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.AddressDailyLimit != defaultAddressLimit {
+		t.Fatalf("default %d", cfg.AddressDailyLimit)
+	}
+	// A configuration stored before the field existed gets the default.
+	cfg.AddressDailyLimit = 0
+	out, err := NormalizeConfig(cfg)
+	if err != nil || out.AddressDailyLimit != defaultAddressLimit {
+		t.Fatalf("missing value: %d %v", out.AddressDailyLimit, err)
+	}
+	for _, bad := range []int{-1, maxAddressLimit + 1} {
+		cfg.AddressDailyLimit = bad
+		if _, err := NormalizeConfig(cfg); err == nil {
+			t.Errorf("address_daily_limit %d was accepted", bad)
+		}
+	}
+	cfg.AddressDailyLimit = 1200
+	if out, err := NormalizeConfig(cfg); err != nil || out.AddressDailyLimit != 1200 {
+		t.Fatalf("1200: %d %v", out.AddressDailyLimit, err)
+	}
+}

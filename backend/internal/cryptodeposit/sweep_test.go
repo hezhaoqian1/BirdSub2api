@@ -236,11 +236,158 @@ func TestManualSweepRequestWorksWithAutoOff(t *testing.T) {
 	if got := h.treasuryBalance(); got != "10" {
 		t.Fatalf("treasury holds %s", got)
 	}
-	// One request, one round: a later deposit waits for the next request.
+	// The request is closed once nothing is left: a later deposit waits for
+	// the next request.
+	h.tick()
+	if raw := h.settings.m[SettingKeySweepRequest]; raw != "" {
+		t.Fatalf("the request should be closed, still %q", raw)
+	}
 	creditedDeposit(t, h, 8, "10")
 	h.later(time.Minute)
 	if h.broadcasts() != 1 {
 		t.Fatalf("broadcasts %d", h.broadcasts())
+	}
+}
+
+// One transaction is in flight at a time, so "forward now" needs several
+// passes. One click must still empty every address, not just the first.
+func TestOneManualSweepRequestForwardsEveryAddress(t *testing.T) {
+	h := newHarness(t, withConfig(func(c *Config) { c.Sweep.Auto = false }))
+	for user := int64(7); user <= 9; user++ {
+		creditedDeposit(t, h, user, "10")
+	}
+	if err := h.svc.RequestSweep(h.ctx()); err != nil {
+		t.Fatal(err)
+	}
+	// A restart in between must not lose the request: it is not in memory.
+	h.svc = New(Options{
+		Store: h.store, Settings: h.settings, Alerter: h.alerts, Orders: h.orders, Pins: h.pins,
+		Now: h.clock.Now, AllowPrivateRPC: true,
+	})
+	for range 12 {
+		h.later(5 * time.Second)
+	}
+	if got := h.treasuryBalance(); got != "30" {
+		t.Fatalf("one request forwarded %s of 30", got)
+	}
+	if h.broadcasts() != 3 {
+		t.Fatalf("broadcasts %d", h.broadcasts())
+	}
+	if raw := h.settings.m[SettingKeySweepRequest]; raw != "" {
+		t.Fatalf("the request should be closed, still %q", raw)
+	}
+}
+
+// A request nobody could act on does not come back to life much later.
+func TestManualSweepRequestExpires(t *testing.T) {
+	h := newHarness(t, withConfig(func(c *Config) { c.Sweep.Auto = false }))
+	h.a.set(func(n *fakeNode) { n.down = true })
+	h.b.set(func(n *fakeNode) { n.down = true })
+	if err := h.svc.RequestSweep(h.ctx()); err != nil {
+		t.Fatal(err)
+	}
+	h.later(sweepRequestTTL + time.Minute)
+	h.a.set(func(n *fakeNode) { n.down = false })
+	h.b.set(func(n *fakeNode) { n.down = false })
+	h.later(time.Minute) // nodes are back: the hub is checked again
+	creditedDeposit(t, h, 7, "10")
+	for range 4 {
+		h.later(time.Minute)
+	}
+	if h.broadcasts() != 0 {
+		t.Fatal("an expired request forwarded a later deposit")
+	}
+}
+
+// Public endpoints are load balancers: the head can come from a current
+// backend and the balance from one that has not seen the deposit yet. An
+// empty answer from such a backend must not close the deposit as forwarded.
+func TestStaleNodeStateDoesNotBookADepositAsForwarded(t *testing.T) {
+	h := newHarness(t)
+	addr := creditedDeposit(t, h, 7, "10")
+	h.a.set(func(n *fakeNode) { n.stateLag = 50 })
+
+	h.later(sweepPlanInterval + time.Second)
+	if d := h.onlyDeposit(); d.Swept {
+		t.Fatal("booked as forwarded while the money is still in the deposit address")
+	}
+	if h.broadcasts() != 1 {
+		t.Fatalf("the other node knows the balance, so the sweep should go out: broadcasts %d", h.broadcasts())
+	}
+	h.tick()
+	if got := h.treasuryBalance(); got != "10" {
+		t.Fatalf("treasury holds %s", got)
+	}
+	if left := h.chain.tokenBalance(h.usdt.Contract, addr); left.Sign() != 0 {
+		t.Fatalf("deposit address still holds %s", left)
+	}
+}
+
+// When no node can answer for the block, nothing is decided this pass.
+func TestBalanceNobodyCanVouchForDecidesNothing(t *testing.T) {
+	h := newHarness(t)
+	creditedDeposit(t, h, 7, "10")
+	h.a.set(func(n *fakeNode) { n.stateLag = 50 })
+	h.b.set(func(n *fakeNode) { n.stateLag = 50 })
+	h.later(sweepPlanInterval + time.Second)
+	if d := h.onlyDeposit(); d.Swept || h.broadcasts() != 0 {
+		t.Fatalf("decided on a stale view: swept=%v broadcasts=%d", d.Swept, h.broadcasts())
+	}
+	h.a.set(func(n *fakeNode) { n.stateLag = 0 })
+	h.b.set(func(n *fakeNode) { n.stateLag = 0 })
+	h.later(3 * time.Minute) // past the nodes' cooldown
+	h.tick()
+	if got := h.treasuryBalance(); got != "10" {
+		t.Fatalf("treasury holds %s once the nodes caught up", got)
+	}
+}
+
+// One node that keeps failing must not freeze forwarding: the other one says
+// the transaction is not mined, and that is enough to give up on it in time.
+func TestBrokenNodeDoesNotFreezeAStuckSweep(t *testing.T) {
+	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
+	creditedDeposit(t, h, 7, "10")
+	h.later(sweepPlanInterval + time.Second)
+	if h.broadcasts() != 1 {
+		t.Fatalf("broadcasts %d", h.broadcasts())
+	}
+	h.a.set(func(n *fakeNode) { n.down = true })
+	h.later(sweepGiveUp + time.Minute)
+	sweeps := h.store.allSweeps()
+	if len(sweeps) != 1 || sweeps[0].Status != SweepFailed {
+		t.Fatalf("the stuck sweep should have been given up: %+v", sweeps)
+	}
+	if h.alerts.find("sweep_nonce:") != nil {
+		t.Fatal("a transaction that was never mined is not a foreign use of the key")
+	}
+}
+
+// The nonce moved on and the only node that answers does not know our
+// transaction. With another node silent, that is not proof that someone else
+// used the key: the silent node may be the one that has the receipt.
+func TestUsedNonceIsNotBlamedOnAStrangerWhileANodeIsSilent(t *testing.T) {
+	h := newHarness(t)
+	creditedDeposit(t, h, 7, "10")
+	h.later(sweepPlanInterval + time.Second) // broadcast and mined at once
+	tx, err := decodeSignedTx(h.chain.broadcast[0], 56)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.a.set(func(n *fakeNode) { n.down = true })
+	h.b.set(func(n *fakeNode) { n.hidden[tx.Hash] = true })
+	h.later(sweepRebroadcast + time.Minute)
+	if h.alerts.find("sweep_nonce:") != nil {
+		t.Fatal("raised the stolen-key alert on one node's word")
+	}
+	if sweeps := h.store.allSweeps(); sweeps[0].Status != SweepSent {
+		t.Fatalf("the sweep should still be waiting: %+v", sweeps[0])
+	}
+	// Both nodes answer and neither knows it: now it really is a stranger's.
+	h.a.set(func(n *fakeNode) { n.down = false; n.hidden[tx.Hash] = true })
+	h.later(3 * time.Minute)
+	h.tick()
+	if h.alerts.find("sweep_nonce:") == nil {
+		t.Fatal("every node denies the transaction and the nonce is used: that must be reported")
 	}
 }
 
@@ -295,5 +442,190 @@ func TestLowGasAlert(t *testing.T) {
 	st, err := h.svc.Status(h.ctx())
 	if err != nil || len(st.Chains) != 1 || !st.Chains[0].LowGas || st.Chains[0].OperatorBalance != "0.001" {
 		t.Fatalf("status: %+v %v", st.Chains, err)
+	}
+}
+
+// A forwarding transaction in a block that can still be replaced is not done.
+func TestSweepIsBookedOnlyOnceFinal(t *testing.T) {
+	h := newHarness(t)
+	creditedDeposit(t, h, 7, "10")
+	h.a.set(func(n *fakeNode) { n.finalityLag = 3 })
+	h.b.set(func(n *fakeNode) { n.finalityLag = 3 })
+	h.later(sweepPlanInterval + time.Second)
+	h.tick()
+	if s := h.store.allSweeps()[0]; s.Status != SweepSent || h.onlyDeposit().Swept {
+		t.Fatalf("booked as forwarded before the block was final: %q swept=%v", s.Status, h.onlyDeposit().Swept)
+	}
+	h.chain.mine(3)
+	h.tick()
+	if s := h.store.allSweeps()[0]; s.Status != SweepConfirmed || !h.onlyDeposit().Swept {
+		t.Fatalf("still open after finality: %q swept=%v", s.Status, h.onlyDeposit().Swept)
+	}
+}
+
+// A successful transaction without the contract's own event moved nothing.
+// Here one node makes the receipt up; the money is still at the address.
+func TestSweepWithoutProofIsNotBookedAsForwarded(t *testing.T) {
+	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
+	creditedDeposit(t, h, 7, "10")
+	h.later(sweepPlanInterval + time.Second)
+	tx, err := decodeSignedTx(h.chain.broadcast[0], 56)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.a.set(func(n *fakeNode) {
+		n.forgedReceipts[tx.Hash] = &RPCReceipt{
+			Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
+			TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
+		}
+	})
+	h.tick()
+	if s := h.store.allSweeps()[0]; s.Status != SweepFailed {
+		t.Fatalf("status %q", s.Status)
+	}
+	if h.onlyDeposit().Swept {
+		t.Fatal("booked as forwarded although nothing moved")
+	}
+}
+
+// One node's finalized block has stopped. It says "not yet" for ever, which
+// must not keep every later forward waiting while others know better.
+func TestStuckFinalityOfOneNodeDoesNotStopForwarding(t *testing.T) {
+	h := newHarness(t)
+	h.a.set(func(n *fakeNode) { n.finalStoppedAt = h.chain.head })
+	h.addNode()
+	first, second := h.address(7), h.address(8)
+	h.pay(first, "10")
+	h.pay(second, "20")
+	h.run(5 * time.Minute)
+	if got := h.treasuryBalance(); got != "30" {
+		t.Fatalf("treasury %s", got)
+	}
+}
+
+func TestSweepNobodyCallsFinalIsReported(t *testing.T) {
+	h := newHarness(t)
+	creditedDeposit(t, h, 7, "10")
+	h.a.set(func(n *fakeNode) { n.finalStoppedAt = h.chain.head - 1 })
+	h.b.set(func(n *fakeNode) { n.finalStoppedAt = h.chain.head - 1 })
+	h.run(10 * time.Minute)
+	if h.alerts.find("sweep_unsettled:") != nil {
+		t.Fatal("too early")
+	}
+	h.run(10 * time.Minute)
+	if h.store.allSweeps()[0].Status != SweepSent {
+		t.Fatalf("status %q", h.store.allSweeps()[0].Status)
+	}
+	if h.alerts.find("sweep_unsettled:") == nil {
+		t.Fatal("every later forward is waiting and nobody is told")
+	}
+}
+
+// "Forward now" outlives a moment of high fees.
+func TestManualSweepRequestSurvivesATemporaryObstacle(t *testing.T) {
+	h := newHarness(t, withConfig(func(c *Config) { c.Sweep.Auto = false }))
+	creditedDeposit(t, h, 7, "10")
+	setPrice := func(p *big.Int) *big.Int {
+		h.chain.mu.Lock()
+		defer h.chain.mu.Unlock()
+		old := h.chain.gasPrice
+		h.chain.gasPrice = p
+		return old
+	}
+	normal := setPrice(tokens(t, "0.000000005")) // 5 gwei
+	if err := h.svc.RequestSweep(h.ctx()); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if h.broadcasts() != 0 {
+		t.Fatal("test setup: the fee should have been too high")
+	}
+	before := h.a.count("eth_estimateGas") + h.b.count("eth_estimateGas")
+	for range 5 {
+		h.later(5 * time.Second)
+	}
+	if n := h.a.count("eth_estimateGas") + h.b.count("eth_estimateGas") - before; n > 1 {
+		t.Fatalf("asked %d times in 25 seconds while waiting for the fee to fall", n)
+	}
+	setPrice(normal)
+	h.later(time.Minute)
+	h.later(time.Minute)
+	if got := h.treasuryBalance(); got != "10" {
+		t.Fatalf("treasury %s: the request was dropped", got)
+	}
+	h.later(time.Minute)
+	if raw := h.settings.m[SettingKeySweepRequest]; raw != "" {
+		t.Fatalf("nothing is left to forward, but the request is still open: %q", raw)
+	}
+}
+
+// The nodes refuse a broadcast (say, a nonce read from a lagging one). It is
+// tried again minutes later, and "forward now" stays in force until then.
+func TestManualSweepRequestSurvivesARefusedBroadcast(t *testing.T) {
+	h := newHarness(t, withConfig(func(c *Config) { c.Sweep.Auto = false }))
+	creditedDeposit(t, h, 7, "10")
+	refuse := func(v bool) {
+		h.chain.mu.Lock()
+		h.chain.refuseSends = v
+		h.chain.mu.Unlock()
+	}
+	refuse(true)
+	if err := h.svc.RequestSweep(h.ctx()); err != nil {
+		t.Fatal(err)
+	}
+	h.tick()
+	if all := h.store.allSweeps(); len(all) != 1 || all[0].Status != SweepFailed {
+		t.Fatalf("test setup: %+v", all)
+	}
+	refuse(false)
+	h.run(4 * time.Minute)
+	if h.broadcasts() != 0 {
+		t.Fatal("tried again without a pause")
+	}
+	h.run(3 * time.Minute)
+	if got := h.treasuryBalance(); got != "10" {
+		t.Fatalf("treasury %s", got)
+	}
+	if raw := h.settings.m[SettingKeySweepRequest]; raw != "" {
+		t.Fatalf("done, but the request is still open: %q", raw)
+	}
+}
+
+// Every node takes the transaction and none of the answers arrives. It is on
+// its way: calling it failed would send a second one.
+func TestUnacknowledgedBroadcastIsFollowedUp(t *testing.T) {
+	h := newHarness(t)
+	creditedDeposit(t, h, 7, "10")
+	h.a.set(func(n *fakeNode) { n.losesAnswers = true })
+	h.b.set(func(n *fakeNode) { n.losesAnswers = true })
+	h.run(2 * time.Minute)
+	all := h.store.allSweeps()
+	if len(all) != 1 || all[0].Status != SweepConfirmed || h.treasuryBalance() != "10" {
+		t.Fatalf("sweeps %+v, treasury %s", all, h.treasuryBalance())
+	}
+	if h.broadcasts() != 1 {
+		t.Fatalf("%d transactions for one deposit", h.broadcasts())
+	}
+}
+
+// A transaction that waited long to be mined is not "unsettled" the moment it
+// is: the clock starts with the receipt.
+func TestLateMinedSweepRaisesNoAlert(t *testing.T) {
+	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
+	creditedDeposit(t, h, 7, "10")
+	h.run(20 * time.Minute)
+	if len(h.store.allSweeps()) != 1 || h.store.allSweeps()[0].Status != SweepSent {
+		t.Fatalf("test setup: %+v", h.store.allSweeps())
+	}
+	h.a.set(func(n *fakeNode) { n.finalityLag = 5 })
+	h.b.set(func(n *fakeNode) { n.finalityLag = 5 })
+	h.chain.minePending()
+	h.tick()
+	if a := h.alerts.find("sweep_unsettled:"); a != nil {
+		t.Fatalf("mined a second ago: %+v", a)
+	}
+	h.run(time.Minute)
+	if h.store.allSweeps()[0].Status != SweepConfirmed {
+		t.Fatalf("status %q", h.store.allSweeps()[0].Status)
 	}
 }

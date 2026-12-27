@@ -134,6 +134,9 @@
                   <template v-if="status.stats.confirming_count > 0">
                     · {{ t('cryptoDeposit.admin.health.confirming', { count: status.stats.confirming_count }) }}
                   </template>
+                  <template v-if="chain.rescan_remaining > 0">
+                    · {{ t('cryptoDeposit.admin.health.rescanning', { count: chain.rescan_remaining.toLocaleString('en-US') }) }}
+                  </template>
                 </dd>
               </div>
             </div>
@@ -307,7 +310,7 @@
 
         <!-- Settings -->
         <div v-else class="card p-6">
-          <CryptoDepositSettings @changed="loadStatus" />
+          <CryptoDepositSettings :rescan-remaining="chain?.rescan_remaining ?? 0" @changed="loadStatus" />
         </div>
       </template>
     </div>

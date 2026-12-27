@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -77,6 +79,35 @@ func (a cryptoDepositAlerter) Alert(ctx context.Context, alert cryptodeposit.Ale
 	})
 }
 
+const cryptoDepositCodePrefix = "CD-"
+
+// newCryptoDepositRechargeCode returns the redeem code of a deposit order.
+//
+// Fulfilment creates this code as an ordinary unused balance code and redeems
+// it a moment later, and the public redeem endpoint accepts any unused code.
+// So the code must be impossible to guess: it is 112 random bits, never
+// anything computed from the transaction, which the whole world can see.
+// It fits redeem_codes.code (32 characters).
+func newCryptoDepositRechargeCode() (string, error) {
+	var b [14]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate redeem code: %w", err)
+	}
+	return cryptoDepositCodePrefix + hex.EncodeToString(b[:]), nil
+}
+
+func validCryptoDepositRechargeCode(code string) bool {
+	if len(code) != len(cryptoDepositCodePrefix)+28 || !strings.HasPrefix(code, cryptoDepositCodePrefix) {
+		return false
+	}
+	for _, c := range code[len(cryptoDepositCodePrefix):] {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // cryptoDepositOrders implements cryptodeposit.OrderHost.
 type cryptoDepositOrders struct {
 	ent      *dbent.Client
@@ -87,12 +118,13 @@ type cryptoDepositOrders struct {
 // req.OutTradeNo and fulfils it. Both steps are idempotent: the order is
 // unique on out_trade_no and fulfilment is guarded by the order's lease and
 // its redeem code, so calling this any number of times credits exactly once.
+// The redeem code is random and lives on the order; a retry reads it back.
 func (h cryptoDepositOrders) CreditDeposit(ctx context.Context, req cryptodeposit.CreditRequest) (cryptodeposit.CreditResult, error) {
 	var none cryptodeposit.CreditResult
 	if h.ent == nil || h.payments == nil {
 		return none, errors.New("payment service unavailable")
 	}
-	if req.UserID <= 0 || req.OutTradeNo == "" || req.RechargeCode == "" || req.TxHash == "" {
+	if req.UserID <= 0 || req.OutTradeNo == "" || req.TxHash == "" {
 		return none, errors.New("incomplete credit request")
 	}
 	credit := req.CreditAmount.Round(2)
@@ -114,6 +146,10 @@ func (h cryptoDepositOrders) CreditDeposit(ctx context.Context, req cryptodeposi
 		if paidAt.IsZero() {
 			paidAt = time.Now()
 		}
+		code, err := newCryptoDepositRechargeCode()
+		if err != nil {
+			return none, err
+		}
 		order, err = h.ent.PaymentOrder.Create().
 			SetUserID(user.ID).
 			SetUserEmail(truncateRunes(user.Email, 255)).
@@ -122,7 +158,7 @@ func (h cryptoDepositOrders) CreditDeposit(ctx context.Context, req cryptodeposi
 			SetPayAmount(paid.InexactFloat64()).
 			SetFeeRate(0).
 			SetBonusAmount(0).
-			SetRechargeCode(req.RechargeCode).
+			SetRechargeCode(code).
 			SetOutTradeNo(req.OutTradeNo).
 			SetPaymentType(CryptoDepositPaymentType).
 			SetPaymentTradeNo(req.TxHash).
@@ -152,10 +188,11 @@ func (h cryptoDepositOrders) CreditDeposit(ctx context.Context, req cryptodeposi
 			})
 		}
 	}
-	// The identity is derived from the transaction, so a row that carries it
-	// but belongs to someone else means something is badly wrong. Refuse.
+	// The order number is derived from the transaction, so a row that carries
+	// it but belongs to someone else, or is not a deposit order with a proper
+	// random code, means something is badly wrong. Refuse.
 	if order.UserID != req.UserID || order.PaymentType != CryptoDepositPaymentType ||
-		order.OrderType != payment.OrderTypeBalance || order.RechargeCode != req.RechargeCode {
+		order.OrderType != payment.OrderTypeBalance || !validCryptoDepositRechargeCode(order.RechargeCode) {
 		return none, fmt.Errorf("order %d does not match deposit %s", order.ID, req.OutTradeNo)
 	}
 

@@ -124,10 +124,14 @@ type Config struct {
 	// CreditRate is how many balance units one token unit buys ("6.65").
 	CreditRate string `json:"credit_rate"`
 	// MinDeposit is the smallest transfer (token units) that is credited.
-	MinDeposit          string                 `json:"min_deposit"`
-	ScanIntervalSeconds int                    `json:"scan_interval_seconds"`
-	Chains              map[string]ChainConfig `json:"chains"`
-	Sweep               SweepConfig            `json:"sweep"`
+	MinDeposit          string `json:"min_deposit"`
+	ScanIntervalSeconds int    `json:"scan_interval_seconds"`
+	// AddressDailyLimit caps how many new deposit addresses are issued per
+	// rolling 24h. Every address is watched forever and adds to every scan,
+	// so mass sign-ups must not be able to grow the list without bound.
+	AddressDailyLimit int                    `json:"address_daily_limit"`
+	Chains            map[string]ChainConfig `json:"chains"`
+	Sweep             SweepConfig            `json:"sweep"`
 }
 
 const (
@@ -140,6 +144,8 @@ const (
 	maxRPCEndpoints      = 8
 	maxRPCURLLength      = 300
 	defaultDailyTxLimit  = 200
+	defaultAddressLimit  = 300
+	maxAddressLimit      = 100000
 	maxDailyTxLimit      = 5000
 	defaultScanInterval  = 5
 	defaultCreditRate    = "6.65"
@@ -159,6 +165,7 @@ func DefaultConfig() Config {
 		CreditRate:          defaultCreditRate,
 		MinDeposit:          defaultMinDeposit,
 		ScanIntervalSeconds: defaultScanInterval,
+		AddressDailyLimit:   defaultAddressLimit,
 		Chains:              map[string]ChainConfig{},
 		Sweep: SweepConfig{
 			Auto:         true,
@@ -306,6 +313,14 @@ func normalizeConfig(in Config, allowPrivate bool) (Config, error) {
 	}
 	if out.ScanIntervalSeconds < minScanInterval || out.ScanIntervalSeconds > maxScanInterval {
 		return def, fmt.Errorf("scan_interval_seconds must be between %d and %d", minScanInterval, maxScanInterval)
+	}
+
+	out.AddressDailyLimit = in.AddressDailyLimit
+	if out.AddressDailyLimit == 0 {
+		out.AddressDailyLimit = def.AddressDailyLimit
+	}
+	if out.AddressDailyLimit < 1 || out.AddressDailyLimit > maxAddressLimit {
+		return def, fmt.Errorf("address_daily_limit must be between 1 and %d", maxAddressLimit)
 	}
 
 	for key, cc := range in.Chains {

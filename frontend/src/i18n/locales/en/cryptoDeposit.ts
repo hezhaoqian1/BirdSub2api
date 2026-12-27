@@ -88,6 +88,7 @@ export default {
       CRYPTO_DEPOSIT_BAD_TX_HASH: 'That is not a valid transaction hash',
       CRYPTO_DEPOSIT_UNKNOWN_CHAIN: 'Unsupported network',
       CRYPTO_DEPOSIT_NODES_BUSY: 'The chain nodes did not answer, please try again shortly',
+      CRYPTO_DEPOSIT_ADDRESS_LIMIT: 'No more new deposit addresses today, please try again tomorrow or contact support',
       CRYPTO_DEPOSIT_ERROR: 'The USDT deposit service failed, please try again later'
     },
     admin: {
@@ -129,6 +130,7 @@ export default {
         scanStale: 'Stalled',
         scanIdle: 'Not started',
         scanAt: 'Scanned to block {cursor}, {lag} behind',
+        rescanning: 'rescanning, {count} blocks left',
         scannedAt: 'Last scan {time}',
         confirming: '{count} waiting for confirmations'
       },
@@ -203,6 +205,8 @@ export default {
         minDepositHint: 'Smaller transfers are not credited',
         scanInterval: 'Scan interval (seconds)',
         scanIntervalHint: '3–300, default 5',
+        addressLimit: 'New addresses per day',
+        addressLimitHint: 'Stops mass sign-ups from piling up addresses. Users who have one are not affected. Default 300',
         network: 'Network',
         confirmations: 'Confirmations before crediting',
         confirmationsHint: 'Default {count}. Higher is safer but slower',
@@ -211,7 +215,7 @@ export default {
         rpc: 'RPC endpoints (one per line)',
         rpcDefault: 'Restore defaults',
         rpcTest: 'Test endpoints',
-        rpcHint: 'Endpoints of at least two different providers are needed: a deposit is credited only when two providers confirm it. One provider alone is not believed. Endpoints listed first are used first.',
+        rpcHint: 'Endpoints of at least two different providers are needed, three or more are better: a deposit is credited only when two providers confirm it, and the others stand in when one fails. Endpoints listed first are used first.',
         rpcOk: 'OK',
         rpcFail: 'Failed',
         rpcCanScan: 'Can scan',
@@ -235,10 +239,13 @@ export default {
         lowGasHint: 'Alerts when the gas wallet holds less than this',
         saved: 'Settings saved',
         rescan: 'Rescan',
-        rescanHint: 'If a deposit seems to be missing, scan a recent stretch of blocks again. Deposits already credited are never credited twice.',
+        rescanHint: 'If a deposit seems to be missing, scan a recent stretch of blocks again. Deposits already credited are never credited twice, and new ones keep arriving meanwhile.',
         rescanUnit: 'blocks',
         rescanButton: 'Rescan',
-        rescanDone: 'Scheduled: rescanning from block {block}'
+        rescanDone: 'Scheduled: rescanning from block {block}',
+        rescanRunning: 'Rescanning, {count} blocks left',
+        rescanCancel: 'Cancel rescan',
+        rescanCancelled: 'Rescan cancelled'
       }
     }
   }

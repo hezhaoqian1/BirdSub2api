@@ -175,12 +175,16 @@ func TestPGStoreFullFlow(t *testing.T) {
 	before, _ := NewPGStore(db).ChainState(ctx, ChainBSC)
 	target, err := h.svc.Rescan(ctx, ChainBSC, 50)
 	after, _ := NewPGStore(db).ChainState(ctx, ChainBSC)
-	if err != nil || after.Cursor != target || after.Cursor != before.Cursor-50 {
-		t.Fatalf("rescan: target %d, cursor %d -> %d, %v", target, before.Cursor, after.Cursor, err)
+	if err != nil || target != before.Cursor-50 || after.Cursor != before.Cursor ||
+		after.RescanFrom != target || after.RescanTo != before.Cursor {
+		t.Fatalf("rescan: target %d, state %+v -> %+v, %v", target, before, after, err)
 	}
 	h.tick()
 	if h.orders.count() != 2 {
 		t.Fatalf("a rescan credited again: %d orders", h.orders.count())
+	}
+	if done, _ := NewPGStore(db).ChainState(ctx, ChainBSC); done.RescanTo != 0 || done.RescanFrom != 0 || done.Cursor < before.Cursor {
+		t.Fatalf("after the rescan: %+v", done)
 	}
 }
 
@@ -323,19 +327,33 @@ func TestPGStoreRules(t *testing.T) {
 	if err != nil || inflight == nil || inflight.ID != first || inflight.Nonce != 3 || inflight.GasPrice.Int64() != 55_000_000 || inflight.RawTx != "0xf86b" {
 		t.Fatalf("in-flight sweep: %+v %v", inflight, err)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), 10); len(cands) != 1 || cands[0].Pending.String() != "5" || cands[0].Index != credited[0].indexOf(got) {
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour), 10); len(cands) != 1 || cands[0].Pending.String() != "5" || cands[0].Index != credited[0].indexOf(got) {
 		t.Fatalf("candidates: %+v", cands)
 	}
 	if err := store.FinishSweep(ctx, first, SweepFailed, sw.Amount, decimal.NullDecimal{}, "reverted"); err != nil {
 		t.Fatal(err)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), 10); len(cands) != 0 {
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(-time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 1 || !cands[0].BackingOff {
 		t.Fatalf("an address whose sweep just failed must back off: %+v", cands)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 1 {
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(-time.Hour), 10); len(cands) != 1 || cands[0].BackingOff {
 		t.Fatalf("after the back-off the address is a candidate again: %+v", cands)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub2, time.Now().Add(time.Hour), 10); len(cands) != 0 {
+	// A refused broadcast has its own, shorter back-off.
+	refused, err := store.InsertSweep(ctx, sw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishSweep(ctx, refused, SweepFailed, sw.Amount, decimal.NullDecimal{}, sweepRefusedNote+"nonce too low"); err != nil {
+		t.Fatal(err)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(-time.Hour), 10); len(cands) != 1 || !cands[0].BackingOff {
+		t.Fatalf("a refused broadcast must back off: %+v", cands)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 1 || cands[0].BackingOff {
+		t.Fatalf("after the short back-off: %+v", cands)
+	}
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub2, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 0 {
 		t.Fatalf("addresses of another hub cannot be swept through this one: %+v", cands)
 	}
 	second, err := store.InsertSweep(ctx, sw)
@@ -349,16 +367,16 @@ func TestPGStoreRules(t *testing.T) {
 	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 102, second); err != nil {
 		t.Fatal(err)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 1 {
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 1 {
 		t.Fatal("a deposit mined after the sweep's block was marked forwarded")
 	}
 	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 103, second); err != nil {
 		t.Fatal(err)
 	}
-	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), 10); len(cands) != 0 {
+	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 0 {
 		t.Fatalf("still a candidate after being forwarded: %+v", cands)
 	}
-	if n, err := store.CountSweepsSince(ctx, ChainBSC, time.Now().Add(-time.Hour)); err != nil || n != 2 {
+	if n, err := store.CountSweepsSince(ctx, ChainBSC, time.Now().Add(-time.Hour)); err != nil || n != 3 {
 		t.Fatalf("CountSweepsSince: %d %v", n, err)
 	}
 
@@ -372,18 +390,146 @@ func TestPGStoreRules(t *testing.T) {
 	if err := store.SaveScanProgress(ctx, ChainBSC, 1000, 1010); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RewindCursor(ctx, ChainBSC, 2000); err != nil {
-		t.Fatal(err)
-	}
 	state, err := store.ChainState(ctx, ChainBSC)
-	if err != nil || state.Cursor != 1000 || state.Head != 1010 || !parseHubStatus(state.HubStatus).Verified || state.OperatorBalance.Decimal.String() != "0.0123" {
-		t.Fatalf("state: %+v %v (RewindCursor must never move forward)", state, err)
+	if err != nil || state.Cursor != 1000 || state.Head != 1010 || state.RescanTo != 0 ||
+		!parseHubStatus(state.HubStatus).Verified || state.OperatorBalance.Decimal.String() != "0.0123" {
+		t.Fatalf("state: %+v %v", state, err)
 	}
-	if err := store.RewindCursor(ctx, ChainBSC, 900); err != nil {
+
+	// The second look has its own position and moves only from where the
+	// caller found it.
+	for _, m := range []struct{ from, to, want uint64 }{{0, 800, 800}, {700, 900, 800}, {800, 950, 950}} {
+		if err := store.SaveSecondLook(ctx, ChainBSC, m.from, m.to); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := store.ChainState(ctx, ChainBSC); err != nil || st.Second != m.want || st.Cursor != 1000 {
+			t.Fatalf("second look %d -> %d: %+v %v", m.from, m.to, st, err)
+		}
+	}
+
+	// A rescan has its own range and leaves the cursor alone.
+	rescan := func() (uint64, uint64) {
+		t.Helper()
+		st, err := store.ChainState(ctx, ChainBSC)
+		if err != nil || st.Cursor != 1000 {
+			t.Fatalf("state: %+v %v (a rescan must not touch the cursor)", st, err)
+		}
+		return st.RescanFrom, st.RescanTo
+	}
+	if err := store.RequestRescan(ctx, ChainBSC, 400, 1000); err != nil {
 		t.Fatal(err)
 	}
-	if state, _ = store.ChainState(ctx, ChainBSC); state.Cursor != 900 {
-		t.Fatalf("cursor %d after rewind", state.Cursor)
+	if from, to := rescan(); from != 400 || to != 1000 {
+		t.Fatalf("rescan range %d..%d", from, to)
+	}
+	if moved, err := store.AdvanceRescan(ctx, ChainBSC, 400, 700); err != nil || !moved {
+		t.Fatalf("advance: %v %v", moved, err)
+	}
+	// A second request while one is running widens the range to cover both.
+	if err := store.RequestRescan(ctx, ChainBSC, 600, 1200); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := rescan(); from != 600 || to != 1200 {
+		t.Fatalf("merged range %d..%d", from, to)
+	}
+	if err := store.RequestRescan(ctx, ChainBSC, 100, 300); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := rescan(); from != 100 || to != 1200 {
+		t.Fatalf("merged range %d..%d", from, to)
+	}
+	// The pass that was working on block 600 finds the range changed under it.
+	if moved, err := store.AdvanceRescan(ctx, ChainBSC, 600, 900); err != nil || moved {
+		t.Fatalf("a stale advance went through: %v %v", moved, err)
+	}
+	// A scan pass saving its progress meanwhile does not undo the request.
+	if err := store.SaveScanProgress(ctx, ChainBSC, 1000, 1020); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := rescan(); from != 100 || to != 1200 {
+		t.Fatalf("range after a scan pass %d..%d", from, to)
+	}
+	// Only a higher head counts as movement: a node that has stopped syncing
+	// is recognised by head_moved_at standing still.
+	moved1, err := store.ChainState(ctx, ChainBSC)
+	if err != nil || !moved1.HeadMovedAt.After(state.HeadMovedAt) {
+		t.Fatalf("head_moved_at must follow a rising head: %v then %v, %v", state.HeadMovedAt, moved1.HeadMovedAt, err)
+	}
+	if err := store.SaveScanProgress(ctx, ChainBSC, 1000, 1020); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := store.ChainState(ctx, ChainBSC); err != nil || !again.HeadMovedAt.Equal(moved1.HeadMovedAt) || !again.UpdatedAt.After(moved1.UpdatedAt) {
+		t.Fatalf("head_moved_at must stay with an unchanged head: %+v %v", again, err)
+	}
+	if moved, err := store.AdvanceRescan(ctx, ChainBSC, 100, 1201); err != nil || !moved {
+		t.Fatalf("final advance: %v %v", moved, err)
+	}
+	if from, to := rescan(); from != 0 || to != 0 {
+		t.Fatalf("range after the last block %d..%d", from, to)
+	}
+	if err := store.RequestRescan(ctx, ChainBSC, 10, 20); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ClearRescan(ctx, ChainBSC); err != nil {
+		t.Fatal(err)
+	}
+	if from, to := rescan(); from != 0 || to != 0 {
+		t.Fatalf("range after cancelling %d..%d", from, to)
+	}
+	// Dust is closed in one statement; a transaction credited in one block is
+	// recognised when it turns up in another.
+	large := Deposit{
+		Chain: ChainBSC, TxHash: Keccak256([]byte("big")), LogIndex: 1, BlockNumber: 5000, BlockHash: Keccak256([]byte("block a")),
+		TokenSymbol: "USDT", TokenContract: mustAddr(t, "0x55d398326f99059fF775485246999027B3197955"),
+		From: mustAddr(t, "0x00000000000000000000000000000000000000f1"), To: mustAddr(t, "0x00000000000000000000000000000000000000f2"),
+		UserID: 70, AmountRaw: big10(18), Amount: decimal.NewFromInt(1),
+	}
+	small := large
+	small.TxHash, small.AmountRaw, small.Amount = Keccak256([]byte("small")), big10(14), decimal.RequireFromString("0.0001")
+	later = small
+	later.TxHash, later.BlockNumber = Keccak256([]byte("small and recent")), 5001
+	for _, d := range []Deposit{large, small, later} {
+		if _, err := store.UpsertDeposit(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := store.CloseBelowMinimum(ctx, ChainBSC, decimal.NewFromInt(1), 5000, "too small"); err != nil || n != 1 {
+		t.Fatalf("CloseBelowMinimum closed %d rows, %v", n, err)
+	}
+	open, err := store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var largeID int64
+	stillOpen := map[Hash]bool{}
+	for _, d := range open {
+		stillOpen[d.TxHash] = true
+		if d.TxHash == large.TxHash {
+			largeID = d.ID
+		}
+	}
+	if !stillOpen[large.TxHash] || stillOpen[small.TxHash] || !stillOpen[later.TxHash] {
+		t.Fatalf("wrong rows closed: %v", stillOpen)
+	}
+	otherBlock := Keccak256([]byte("block b"))
+	if paid, err := store.CreditedInAnotherBlock(ctx, ChainBSC, large.TxHash, otherBlock); err != nil || paid {
+		t.Fatalf("not credited yet: %v %v", paid, err)
+	}
+	if err := store.MarkDepositCredited(ctx, largeID, 9001, decimal.RequireFromString("6.65"), decimal.RequireFromString("6.65")); err != nil {
+		t.Fatal(err)
+	}
+	if paid, err := store.CreditedInAnotherBlock(ctx, ChainBSC, large.TxHash, otherBlock); err != nil || !paid {
+		t.Fatalf("credited in another block: %v %v", paid, err)
+	}
+	if paid, err := store.CreditedInAnotherBlock(ctx, ChainBSC, large.TxHash, large.BlockHash); err != nil || paid {
+		t.Fatalf("a second transfer of the same transaction is not a duplicate: %v %v", paid, err)
+	}
+
+	if n, err := store.CountAddressesSince(ctx, time.Now().Add(-time.Hour)); err != nil || n < 1 {
+		t.Fatalf("CountAddressesSince: %d %v", n, err)
+	}
+	if n, err := store.CountAddressesSince(ctx, time.Now().Add(time.Hour)); err != nil || n != 0 {
+		t.Fatalf("CountAddressesSince in the future: %d %v", n, err)
 	}
 }
 
@@ -395,4 +541,8 @@ func (d Deposit) indexOf(rows []*AddressRow) uint64 {
 		}
 	}
 	return 0
+}
+
+func big10(exp int64) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(exp), nil)
 }

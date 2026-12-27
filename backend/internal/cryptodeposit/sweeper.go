@@ -2,6 +2,7 @@ package cryptodeposit
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -24,28 +25,43 @@ const (
 	sweepRebroadcast    = 3 * time.Minute
 	sweepGiveUp         = 45 * time.Minute
 	sweepFailureBackoff = 30 * time.Minute
+	// A broadcast that the nodes refused (a nonce read from a lagging node, a
+	// moment without gas money) moved nothing and is worth trying again soon.
+	sweepRefusedBackoff = 5 * time.Minute
+	sweepRefusedNote    = "broadcast: "
 	sweepCandidateLimit = 20
+	// sweepRequestTTL is how long an admin's "forward now" stays in force
+	// while there is still something to forward.
+	sweepRequestTTL = 30 * time.Minute
+	// sweepUnsettledAfter: a mined transaction is final within seconds.
+	sweepUnsettledAfter = 15 * time.Minute
 )
 
-func (s *Service) sweepRequested(ctx context.Context) (time.Time, bool) {
+// sweepRequested reports whether an admin's "forward now" is still open. The
+// request lives in the settings table, not in memory, so it survives a
+// restart and means the same thing on every instance. It stays open until a
+// planning pass finds nothing left to forward (see sweep), or until it is
+// sweepRequestTTL old.
+func (s *Service) sweepRequested(ctx context.Context) bool {
 	if s.settings == nil {
-		return time.Time{}, false
+		return false
 	}
 	raw, err := s.settings.GetValue(ctx, SettingKeySweepRequest)
 	if err != nil || strings.TrimSpace(raw) == "" {
-		return time.Time{}, false
+		return false
 	}
 	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
-	if err != nil {
-		return time.Time{}, false
+	if err != nil || s.now().Sub(at) > sweepRequestTTL {
+		s.closeSweepRequest(ctx)
+		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A request older than ten minutes was made for a pass that has long gone.
-	if !at.After(s.sweepReqAt) || s.now().Sub(at) > 10*time.Minute {
-		return time.Time{}, false
+	return true
+}
+
+func (s *Service) closeSweepRequest(ctx context.Context) {
+	if s.settings != nil {
+		_ = s.settings.Set(ctx, SettingKeySweepRequest, "")
 	}
-	return at, true
 }
 
 // sweep settles the chain's in-flight forwarding transaction, then, if none
@@ -64,18 +80,21 @@ func (s *Service) sweep(ctx context.Context, cfg Config, chain Chain, pool *RPCP
 		return
 	}
 
-	requestedAt, requested := s.sweepRequested(ctx)
+	requested := s.sweepRequested(ctx)
 	s.mu.Lock()
 	due := s.now().Sub(s.sweepPlanAt[chain.Key]) >= sweepPlanInterval
+	waits := s.sweepWaits[chain.Key]
 	s.mu.Unlock()
-	if !requested && (!cfg.Sweep.Auto || !due) {
+	if !requested && !cfg.Sweep.Auto {
+		return
+	}
+	// A request is worked off pass by pass, unless the last one ended on
+	// something that needs a moment (a high fee, a silent node).
+	if !due && (!requested || waits) {
 		return
 	}
 	s.mu.Lock()
 	s.sweepPlanAt[chain.Key] = s.now()
-	if requested {
-		s.sweepReqAt = requestedAt
-	}
 	s.mu.Unlock()
 
 	state, err := s.store.ChainState(ctx, chain.Key)
@@ -88,21 +107,43 @@ func (s *Service) sweep(ctx context.Context, cfg Config, chain Chain, pool *RPCP
 		// stale: sign nothing.
 		return
 	}
-	s.planSweep(ctx, cfg, chain, pool, head)
-}
-
-func (s *Service) planSweep(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) {
-	candidates, err := s.store.SweepCandidates(ctx, chain.Key, s.pins.Hub, s.now().Add(-sweepFailureBackoff), sweepCandidateLimit)
-	if err != nil {
-		slog.Warn("[CryptoDeposit] cannot list sweep candidates", "chain", chain.Key, "error", err)
+	// Balances are read as of one block (see planSweep). The head of this
+	// pass may be a minute old after a long scan, and plain nodes keep the
+	// state of recent blocks only, so take a current one that two providers
+	// have reached.
+	current, err := pool.AgreedHead(ctx, head)
+	if err != nil || current < head {
 		return
 	}
+	head = current
+	started, exhausted := s.planSweep(ctx, cfg, chain, pool, head)
+	s.mu.Lock()
+	s.sweepWaits[chain.Key] = !started && !exhausted
+	s.mu.Unlock()
+	// One transaction is in flight per chain, so a request to forward
+	// everything takes several passes. It is closed only when a pass went
+	// through every candidate and found nothing more to send.
+	if requested && !started && exhausted {
+		s.closeSweepRequest(ctx)
+	}
+}
+
+// planSweep starts at most one forwarding transaction. started reports that
+// one is now in flight; exhausted reports that every candidate was looked at and
+// waiting would not change the result (as opposed to a node error, or a fee
+// that is too high at the moment).
+func (s *Service) planSweep(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) (started, exhausted bool) {
+	candidates, err := s.store.SweepCandidates(ctx, chain.Key, s.pins.Hub, s.now().Add(-sweepFailureBackoff), s.now().Add(-sweepRefusedBackoff), sweepCandidateLimit)
+	if err != nil {
+		slog.Warn("[CryptoDeposit] cannot list sweep candidates", "chain", chain.Key, "error", err)
+		return false, false
+	}
 	if len(candidates) == 0 {
-		return
+		return false, true
 	}
 	sent, err := s.store.CountSweepsSince(ctx, chain.Key, s.now().Add(-24*time.Hour))
 	if err != nil {
-		return
+		return false, false
 	}
 	if sent >= cfg.Sweep.DailyTxLimit {
 		s.alert(ctx, false, "sweep_daily_limit:"+chain.Key+":"+s.dayKey(),
@@ -110,22 +151,32 @@ func (s *Service) planSweep(ctx context.Context, cfg Config, chain Chain, pool *
 			"网络："+chain.Name,
 			"上限："+strconv.Itoa(cfg.Sweep.DailyTxLimit)+" 笔 / 24 小时",
 			"说明：这是防止有人用大量小额转账耗光手续费钱包。充值入账不受影响。")
-		return
+		return false, true
 	}
 
+	deferred := false
 	for _, c := range candidates {
 		if ctx.Err() != nil {
-			return
+			return false, false
+		}
+		if c.BackingOff {
+			deferred = true
+			continue
 		}
 		token, ok := chain.TokenByContract(c.TokenContract)
 		if !ok {
 			continue
 		}
 		// What the address really holds decides, not what our rows add up to.
-		rawBalance, err := pool.TokenBalance(ctx, c.TokenContract, c.Address)
+		// The balance is read as of block `head`, never as of "latest": a
+		// node that lags behind the deposit would report an empty address,
+		// and the deposit would be booked as forwarded while the money is
+		// still sitting there. A node that has not reached `head` cannot
+		// answer for that block, so it is skipped instead of believed.
+		rawBalance, err := pool.TokenBalanceAt(ctx, c.TokenContract, c.Address, head)
 		if err != nil {
 			slog.Warn("[CryptoDeposit] cannot read deposit address balance", "address", c.Address.Hex(), "error", err)
-			return
+			return false, false
 		}
 		balance := decimal.NewFromBigInt(rawBalance, -int32(token.Decimals))
 		if rawBalance.Sign() == 0 {
@@ -137,15 +188,26 @@ func (s *Service) planSweep(ctx context.Context, cfg Config, chain Chain, pool *
 		if balance.LessThan(cfg.MinSweepAmount()) {
 			continue
 		}
-		if s.startSweep(ctx, cfg, chain, pool, token, c, balance) {
-			return // one transaction in flight per chain
+		switch s.startSweep(ctx, cfg, chain, pool, token, c, balance) {
+		case sweepStarted:
+			return true, false // one transaction in flight per chain
+		case sweepDeferred:
+			deferred = true
 		}
 	}
+	return false, !deferred
 }
 
-// startSweep builds, signs, records and broadcasts one forwarding
-// transaction. It returns true when a transaction is now in flight.
-func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, token Token, c SweepCandidate, balance decimal.Decimal) bool {
+type sweepOutcome int
+
+const (
+	sweepStarted  sweepOutcome = iota // a transaction is in flight
+	sweepRefused                      // recorded as failed; this address is left alone for a while
+	sweepDeferred                     // not now: the fee, the gas wallet or a node is in the way
+)
+
+// startSweep builds, signs, records and broadcasts one forwarding transaction.
+func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, token Token, c SweepCandidate, balance decimal.Decimal) sweepOutcome {
 	operator := s.pins.Operator
 	hub := s.pins.Hub
 	calldata := EncodeCall(selSweepERC20, DepositSalt(c.Index), AddressWord(token.Contract))
@@ -173,8 +235,9 @@ func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool 
 	if err != nil {
 		if isRevert(err) {
 			fail("合约拒绝了这笔归集：" + truncate(err.Error(), 160))
+			return sweepRefused
 		}
-		return false
+		return sweepDeferred
 	}
 	gasLimit := gas + gas/4
 	if gasLimit < sweepGasFloor {
@@ -182,11 +245,11 @@ func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool 
 	}
 	if gasLimit > sweepGasCeiling {
 		fail("预估用气量异常（" + strconv.FormatUint(gas, 10) + "），未签名")
-		return false
+		return sweepRefused
 	}
 	gasPrice, err := pool.GasPrice(ctx)
 	if err != nil || gasPrice.Sign() <= 0 {
-		return false
+		return sweepDeferred
 	}
 	// A little headroom so the transaction is not stuck behind a small bump.
 	gasPrice = new(big.Int).Div(new(big.Int).Mul(gasPrice, big.NewInt(11)), big.NewInt(10))
@@ -198,11 +261,11 @@ func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool 
 			"网络："+chain.Name,
 			"当前一笔约："+fee.Round(6).String()+" "+chain.NativeSymbol+"（上限 "+cfg.Sweep.MaxFeeNative+"）",
 			"说明：手续费回落后自动继续。充值入账不受影响。")
-		return false
+		return sweepDeferred
 	}
 	gasBalance, err := pool.NativeBalance(ctx, operator.Address())
 	if err != nil {
-		return false
+		return sweepDeferred
 	}
 	if gasBalance.Cmp(feeWei) < 0 {
 		s.alert(ctx, true, "sweep_no_gas:"+chain.Key+":"+s.dayKey(),
@@ -212,19 +275,19 @@ func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool 
 			"余额："+decimal.NewFromBigInt(gasBalance, -18).Round(6).String()+" "+chain.NativeSymbol,
 			"影响：充值照常入账，但钱留在用户充值地址里，不会自动转进冷钱包。",
 			"处理：往这个钱包转一点 "+chain.NativeSymbol+"。")
-		return false
+		return sweepDeferred
 	}
 	// "latest", not "pending": with one transaction in flight at a time the
 	// two are equal, and "latest" cannot be inflated by a node's stale pool.
 	nonce, err := pool.Nonce(ctx, operator.Address(), "latest")
 	if err != nil {
-		return false
+		return sweepDeferred
 	}
 	tx := LegacyTx{ChainID: chain.ChainID, Nonce: nonce, GasPrice: gasPrice, Gas: gasLimit, To: hub, Value: new(big.Int), Data: calldata}
 	raw, hash, err := operator.SignSweep(tx, s.pins.Hub)
 	if err != nil {
 		fail("签名被拒绝：" + err.Error())
-		return false
+		return sweepRefused
 	}
 	// Record first, broadcast second: a crash between the two leaves a row
 	// that the next pass re-broadcasts, never an unknown transaction.
@@ -235,28 +298,38 @@ func (s *Service) startSweep(ctx context.Context, cfg Config, chain Chain, pool 
 	})
 	if err != nil {
 		slog.Warn("[CryptoDeposit] cannot record sweep", "error", err)
-		return false
+		return sweepDeferred
 	}
-	if err := pool.SendRaw(ctx, raw); err != nil {
-		_ = s.store.FinishSweep(ctx, id, SweepFailed, balance, decimal.NullDecimal{}, "broadcast: "+truncate(err.Error(), 200))
+	if err := pool.SendRaw(ctx, raw); errors.Is(err, errBroadcastUnknown) {
+		// It may have gone out. The row stays in flight; settleSweep looks for
+		// the receipt and sends it again if there is none.
+		slog.Warn("[CryptoDeposit] sweep broadcast not acknowledged", "chain", chain.Key, "tx", hash.Hex(), "error", err)
+		return sweepStarted
+	} else if err != nil {
+		_ = s.store.FinishSweep(ctx, id, SweepFailed, balance, decimal.NullDecimal{}, sweepRefusedNote+truncate(err.Error(), 200))
 		slog.Warn("[CryptoDeposit] sweep broadcast refused", "chain", chain.Key, "error", err)
-		return false
+		return sweepDeferred
 	}
 	slog.Info("[CryptoDeposit] sweep sent", "chain", chain.Key, "address", c.Address.Hex(), "token", token.Symbol,
 		"amount", balance.String(), "tx", hash.Hex())
-	return true
+	return sweepStarted
 }
 
 // settleSweep checks the in-flight transaction's receipt.
 func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, sw Sweep) {
-	receipt, err := pool.Receipt(ctx, sw.TxHash)
+	// A node that is down must not freeze forwarding: as long as one node
+	// answers, a missing receipt is handled below (re-broadcast, give up).
+	receipt, unknownEverywhere, err := pool.receiptFromAll(ctx, sw.TxHash)
 	if err != nil {
 		return
 	}
 	age := s.now().Sub(sw.CreatedAt)
 	if receipt == nil {
 		latest, err := pool.Nonce(ctx, sw.Operator, "latest")
-		if err == nil && latest > sw.Nonce && age > sweepRebroadcast {
+		// Only when every node answered and none knows the transaction is a
+		// used nonce proof of a foreign transaction. With some nodes silent,
+		// the one that has our receipt may simply be among them.
+		if err == nil && latest > sw.Nonce && age > sweepRebroadcast && unknownEverywhere {
 			// The nonce was used but no node returns our receipt: another
 			// transaction took the slot. Only possible if the key is used
 			// elsewhere, which must never happen.
@@ -280,7 +353,32 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 		return
 	}
 
-	blockNumber, _ := ParseHexUint64(receipt.BlockNumber)
+	blockNumber, err := ParseHexUint64(receipt.BlockNumber)
+	if err != nil {
+		return
+	}
+	// A block that can still be replaced proves nothing yet. Look again on
+	// the next pass; finality takes a second or two.
+	if final, err := pool.Final(ctx, blockNumber); err != nil || !final {
+		s.mu.Lock()
+		if s.minedSeenAt[sw.ID].IsZero() {
+			s.minedSeenAt[sw.ID] = s.now()
+		}
+		waiting := s.now().Sub(s.minedSeenAt[sw.ID])
+		s.mu.Unlock()
+		if waiting > sweepUnsettledAfter {
+			s.alert(ctx, false, "sweep_unsettled:"+strconv.FormatInt(sw.ID, 10),
+				"一笔归集已上链，但节点一直说它还没最终确定",
+				"网络："+chain.Name,
+				"交易："+chain.ExplorerTx+sw.TxHash.Hex(),
+				"影响：后面的归集都在等它。钱没有丢，充值入账不受影响。",
+				"处理：到后台「USDT 充值 → 设置」测试节点，换掉不支持「最终确定」查询或停止同步的节点。")
+		}
+		return
+	}
+	s.mu.Lock()
+	delete(s.minedSeenAt, sw.ID)
+	s.mu.Unlock()
 	fee := decimal.NullDecimal{}
 	if gasUsed, err := ParseHexBig(receipt.GasUsed); err == nil {
 		price := sw.GasPrice
@@ -299,12 +397,17 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 			"说明：钱还在充值地址里，没有丢；30 分钟后自动再试。")
 		return
 	}
-	amount := sw.Amount
-	if token, ok := chain.TokenByContract(sw.TokenContract); ok {
-		if swept, found := sweptAmountFromReceipt(receipt, sw); found {
-			amount = decimal.NewFromBigInt(swept, -int32(token.Decimals))
-		}
+	// Success alone is no proof that money moved: the contract also succeeds
+	// when it finds nothing to forward. Its own event, for this address, is.
+	token, known := chain.TokenByContract(sw.TokenContract)
+	swept, found := sweptAmountFromReceipt(receipt, sw)
+	if !known || !found {
+		// The deposits stay open. The next round reads the balance and either
+		// finds the address empty or sends again.
+		_ = s.store.FinishSweep(ctx, sw.ID, SweepFailed, sw.Amount, fee, "the transaction forwarded nothing")
+		return
 	}
+	amount := decimal.NewFromBigInt(swept, -int32(token.Decimals))
 	if err := s.store.FinishSweep(ctx, sw.ID, SweepConfirmed, amount, fee, ""); err != nil {
 		return
 	}

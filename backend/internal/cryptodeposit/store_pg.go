@@ -103,6 +103,14 @@ func (s *PGStore) AllocateAddress(ctx context.Context, userID int64, hub Address
 	return row, nil
 }
 
+// CountAddressesSince counts the addresses issued since a point in time.
+func (s *PGStore) CountAddressesSince(ctx context.Context, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM crypto_deposit_addresses WHERE created_at >= $1`, since).Scan(&n)
+	return n, err
+}
+
 // AddressesAfter pages through every address in id order (the scanner's
 // watch list).
 func (s *PGStore) AddressesAfter(ctx context.Context, afterID int64, limit int) ([]AddressRow, error) {
@@ -332,6 +340,30 @@ func (s *PGStore) UpsertDeposit(ctx context.Context, d Deposit) (bool, error) {
 		return false, nil // already final; nothing to do
 	}
 	return inserted, err
+}
+
+// CloseBelowMinimum closes confirming deposits that are too small to credit.
+func (s *PGStore) CloseBelowMinimum(ctx context.Context, chain string, min decimal.Decimal, upToBlock uint64, note string) (int, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE crypto_deposits SET status = 'below_min', last_error = $4, updated_at = NOW()
+		 WHERE chain = $1 AND status = 'confirming' AND amount < $2 AND block_number <= $3`,
+		chain, min.String(), int64(upToBlock), note)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// CreditedInAnotherBlock reports whether a transfer of this transaction was
+// credited from a block other than the given one.
+func (s *PGStore) CreditedInAnotherBlock(ctx context.Context, chain string, txHash, blockHash Hash) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM crypto_deposits
+		                WHERE chain = $1 AND tx_hash = $2 AND status = 'credited' AND block_hash <> $3)`,
+		chain, txHash.Hex(), blockHash.Hex()).Scan(&found)
+	return found, err
 }
 
 // DepositsByStatus lists the oldest deposits in one status on one chain.
@@ -611,19 +643,23 @@ func (s *PGStore) TouchSweep(ctx context.Context, id int64, note string) error {
 // SweepCandidates lists deposit addresses under the given hub that hold
 // confirmed money not yet forwarded, largest first. Addresses whose last
 // attempt failed after failedSince are skipped, which is the retry back-off.
-func (s *PGStore) SweepCandidates(ctx context.Context, chain string, hub Address, failedSince time.Time, limit int) ([]SweepCandidate, error) {
+func (s *PGStore) SweepCandidates(ctx context.Context, chain string, hub Address, failedSince, refusedSince time.Time, limit int) ([]SweepCandidate, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT a.address, a.derivation_index, a.hub, d.token_symbol, d.token_contract, SUM(d.amount)::text
-		  FROM crypto_deposits d
-		  JOIN crypto_deposit_addresses a ON a.address = d.to_address
-		 WHERE d.chain = $1 AND NOT d.swept AND d.status IN ('credited', 'below_min') AND a.hub = $2
-		   AND NOT EXISTS (
+		SELECT c.address, c.derivation_index, c.hub, c.token_symbol, c.token_contract, c.pending::text,
+		       EXISTS (
 		        SELECT 1 FROM crypto_sweeps f
-		         WHERE f.chain = d.chain AND f.address = d.to_address AND f.token_contract = d.token_contract
-		           AND f.status = 'failed' AND f.updated_at > $3)
-		 GROUP BY a.address, a.derivation_index, a.hub, d.token_symbol, d.token_contract
-		 ORDER BY SUM(d.amount) DESC
-		 LIMIT $4`, chain, hub.Lower(), failedSince, limit)
+		         WHERE f.chain = $1 AND f.address = c.address AND f.token_contract = c.token_contract AND f.status = 'failed'
+		           AND f.updated_at > CASE WHEN starts_with(f.error, $5) THEN $4::timestamptz ELSE $3::timestamptz END
+		       ) AS backing_off
+		  FROM (
+		        SELECT a.address, a.derivation_index, a.hub, d.token_symbol, d.token_contract, SUM(d.amount) AS pending
+		          FROM crypto_deposits d
+		          JOIN crypto_deposit_addresses a ON a.address = d.to_address
+		         WHERE d.chain = $1 AND NOT d.swept AND d.status IN ('credited', 'below_min') AND a.hub = $2
+		         GROUP BY a.address, a.derivation_index, a.hub, d.token_symbol, d.token_contract
+		       ) c
+		 ORDER BY backing_off, c.pending DESC
+		 LIMIT $6`, chain, hub.Lower(), failedSince, refusedSince, sweepRefusedNote, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +672,7 @@ func (s *PGStore) SweepCandidates(ctx context.Context, chain string, hub Address
 			index          int64
 			pending        string
 		)
-		if err := rows.Scan(&addr, &index, &h, &c.TokenSymbol, &token, &pending); err != nil {
+		if err := rows.Scan(&addr, &index, &h, &c.TokenSymbol, &token, &pending, &c.BackingOff); err != nil {
 			return nil, err
 		}
 		if c.Address, err = ParseAddress(addr); err != nil {
@@ -718,24 +754,28 @@ func (s *PGStore) PageSweeps(ctx context.Context, page, pageSize int) ([]Sweep, 
 // first scan.
 func (s *PGStore) ChainState(ctx context.Context, chain string) (*ChainState, error) {
 	var (
-		st           ChainState
-		cursor, head int64
-		balance      sql.NullString
+		st                   ChainState
+		cursor, head, second int64
+		rescanFrom, rescanTo int64
+		balance              sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT chain, cursor_block, head_block, hub_status::text, operator_balance::text, updated_at
+		SELECT chain, cursor_block, head_block, second_block, rescan_from, rescan_to, hub_status::text, operator_balance::text,
+		       head_moved_at, updated_at
 		  FROM crypto_chain_state WHERE chain = $1`, chain).Scan(
-		&st.Chain, &cursor, &head, &st.HubStatus, &balance, &st.UpdatedAt)
+		&st.Chain, &cursor, &head, &second, &rescanFrom, &rescanTo, &st.HubStatus, &balance,
+		&st.HeadMovedAt, &st.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if cursor < 0 || head < 0 {
+	if cursor < 0 || head < 0 || second < 0 || rescanFrom < 0 || rescanTo < 0 {
 		return nil, errors.New("negative block number in chain state")
 	}
-	st.Cursor, st.Head = uint64(cursor), uint64(head)
+	st.Cursor, st.Head, st.Second = uint64(cursor), uint64(head), uint64(second)
+	st.RescanFrom, st.RescanTo = uint64(rescanFrom), uint64(rescanTo)
 	if balance.Valid {
 		v, err := decimal.NewFromString(balance.String)
 		if err != nil {
@@ -746,13 +786,25 @@ func (s *PGStore) ChainState(ctx context.Context, chain string) (*ChainState, er
 	return &st, nil
 }
 
-// SaveScanProgress stores how far the scanner got.
+// SaveScanProgress stores how far the scanner got. Nothing else writes the
+// cursor: a rescan has its own columns, so it cannot be undone by a scan pass
+// that was already running when it was requested.
 func (s *PGStore) SaveScanProgress(ctx context.Context, chain string, cursor, head uint64) error {
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO crypto_chain_state (chain, cursor_block, head_block) VALUES ($1, $2, $3)
 		ON CONFLICT (chain) DO UPDATE
-		   SET cursor_block = EXCLUDED.cursor_block, head_block = EXCLUDED.head_block, updated_at = NOW()`,
+		   SET cursor_block = EXCLUDED.cursor_block, head_block = EXCLUDED.head_block, updated_at = NOW(),
+		       head_moved_at = CASE WHEN EXCLUDED.head_block > crypto_chain_state.head_block
+		                            THEN NOW() ELSE crypto_chain_state.head_moved_at END`,
 		chain, int64(cursor), int64(head))
+	return err
+}
+
+// SaveSecondLook moves the position of the second look from `from` to `to`.
+func (s *PGStore) SaveSecondLook(ctx context.Context, chain string, from, to uint64) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE crypto_chain_state SET second_block = $3 WHERE chain = $1 AND second_block = $2`,
+		chain, int64(from), int64(to))
 	return err
 }
 
@@ -770,11 +822,39 @@ func (s *PGStore) SaveHubStatus(ctx context.Context, chain, hubStatusJSON string
 	return err
 }
 
-// RewindCursor moves the scan cursor back so a block range is scanned again.
-// It never moves the cursor forward.
-func (s *PGStore) RewindCursor(ctx context.Context, chain string, cursor uint64) error {
+// RequestRescan queues blocks [from, to] to be read again. A range that is
+// still to do is widened to cover both.
+func (s *PGStore) RequestRescan(ctx context.Context, chain string, from, to uint64) error {
+	if from == 0 || to < from {
+		return errors.New("invalid rescan range")
+	}
 	_, err := s.db.ExecContext(ctx, `
-		UPDATE crypto_chain_state SET cursor_block = $2, updated_at = NOW()
-		 WHERE chain = $1 AND cursor_block > $2`, chain, int64(cursor))
+		UPDATE crypto_chain_state
+		   SET rescan_from = CASE WHEN rescan_to = 0 THEN $2 ELSE LEAST(rescan_from, $2) END,
+		       rescan_to   = GREATEST(rescan_to, $3)
+		 WHERE chain = $1`, chain, int64(from), int64(to))
+	return err
+}
+
+// AdvanceRescan records that the rescan is done below block `next`, and
+// clears the range when that was all of it. It does nothing, and says so,
+// when the range no longer starts at `from`.
+func (s *PGStore) AdvanceRescan(ctx context.Context, chain string, from, next uint64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE crypto_chain_state
+		   SET rescan_from = CASE WHEN $3 > rescan_to THEN 0 ELSE $3 END,
+		       rescan_to   = CASE WHEN $3 > rescan_to THEN 0 ELSE rescan_to END
+		 WHERE chain = $1 AND rescan_from = $2 AND rescan_to > 0`, chain, int64(from), int64(next))
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ClearRescan drops whatever is left of a rescan.
+func (s *PGStore) ClearRescan(ctx context.Context, chain string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE crypto_chain_state SET rescan_from = 0, rescan_to = 0 WHERE chain = $1`, chain)
 	return err
 }

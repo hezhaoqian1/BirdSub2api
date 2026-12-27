@@ -42,10 +42,11 @@ type Alerter interface {
 // CreditRequest asks the host to add balance for one confirmed deposit.
 type CreditRequest struct {
 	UserID int64
-	// OutTradeNo and RechargeCode are derived from (chain, tx, log index), so
-	// retrying the same deposit always names the same order.
-	OutTradeNo   string
-	RechargeCode string
+	// OutTradeNo is derived from (chain, tx, log index), so retrying the same
+	// deposit always names the same order. It is not a secret: everything it
+	// is made of is public. The order's redeem code is therefore NOT part of
+	// this request; the host generates a random one and keeps it on the order.
+	OutTradeNo string
 	// CreditAmount is the balance to add; PaidAmount is the stablecoin
 	// received. Both are rounded to 2 decimals, like every other order.
 	CreditAmount decimal.Decimal
@@ -105,6 +106,13 @@ type AddressRow struct {
 	Hub          Address
 	InitCodeHash Hash
 	CreatedAt    time.Time
+}
+
+// genuine reports whether the stored address is the one its own hub, code
+// hash and index lead to. An edited row fails this: nobody can pick an
+// address first and then find an index that yields it.
+func (r AddressRow) genuine() bool {
+	return r.Address == DepositAddress(r.Hub, r.InitCodeHash, r.Index)
 }
 
 // Deposit is one stablecoin transfer into a deposit address.
@@ -167,16 +175,23 @@ type SweepCandidate struct {
 	TokenSymbol   string
 	TokenContract Address
 	Pending       decimal.Decimal // sum of credited, unswept deposits
+	BackingOff    bool            // the last attempt failed a short while ago: not yet
 }
 
 // ChainState is the scanner's shared view of one chain. It lives in the
 // database so that every instance, not only the leader, can show progress.
 type ChainState struct {
-	Chain           string
-	Cursor          uint64 // last block scanned
-	Head            uint64 // chain head at the last scan
+	Chain  string
+	Cursor uint64 // last block scanned
+	Head   uint64 // chain head at the last scan
+	Second uint64 // last block read a second time (see secondLook)
+	// RescanFrom..RescanTo is the block range an admin asked to be read
+	// again, as far as it is still to do. RescanTo is zero when there is none.
+	RescanFrom      uint64
+	RescanTo        uint64
 	HubStatus       string // JSON of HubStatus
 	OperatorBalance decimal.NullDecimal
+	HeadMovedAt     time.Time // last time a scan saw a higher head than before
 	UpdatedAt       time.Time
 }
 
@@ -223,6 +238,7 @@ type Store interface {
 	AddressOfUser(ctx context.Context, userID int64, hub Address) (*AddressRow, error)
 	AllocateAddress(ctx context.Context, userID int64, hub Address, initCodeHash Hash, derive func(index uint64) Address) (*AddressRow, error)
 	AddressesAfter(ctx context.Context, afterID int64, limit int) ([]AddressRow, error)
+	CountAddressesSince(ctx context.Context, since time.Time) (int, error)
 	FindAddress(ctx context.Context, addr Address) (*AddressRow, error)
 	PageAddresses(ctx context.Context, search string, page, pageSize int) ([]AdminAddress, int, error)
 
@@ -232,6 +248,12 @@ type Store interface {
 	MarkDepositCredited(ctx context.Context, id, orderID int64, rate, creditAmount decimal.Decimal) error
 	MarkDepositStatus(ctx context.Context, id int64, status, note string) error
 	NoteDepositFailure(ctx context.Context, id int64, note string) error
+	// CloseBelowMinimum marks every confirming deposit smaller than min, in
+	// blocks up to upToBlock, as below the minimum.
+	CloseBelowMinimum(ctx context.Context, chain string, min decimal.Decimal, upToBlock uint64, note string) (int, error)
+	// CreditedInAnotherBlock reports whether a transfer of this transaction
+	// was credited from a block other than the given one.
+	CreditedInAnotherBlock(ctx context.Context, chain string, txHash, blockHash Hash) (bool, error)
 	UserDeposits(ctx context.Context, userID int64, limit int) ([]Deposit, error)
 	PageDeposits(ctx context.Context, f DepositFilter, page, pageSize int) ([]AdminDeposit, int, error)
 	Stats(ctx context.Context, dayStart time.Time) (Stats, error)
@@ -241,7 +263,11 @@ type Store interface {
 	InsertSweep(ctx context.Context, s Sweep) (int64, error)
 	FinishSweep(ctx context.Context, id int64, status string, amount decimal.Decimal, fee decimal.NullDecimal, note string) error
 	TouchSweep(ctx context.Context, id int64, note string) error
-	SweepCandidates(ctx context.Context, chain string, hub Address, failedSince time.Time, limit int) ([]SweepCandidate, error)
+	// SweepCandidates lists addresses holding credited deposits, the largest
+	// first and those that are backing off last. An address backs off after a
+	// failure later than failedSince, or after a broadcast that every node
+	// refused (note starts with sweepRefusedNote) later than refusedSince.
+	SweepCandidates(ctx context.Context, chain string, hub Address, failedSince, refusedSince time.Time, limit int) ([]SweepCandidate, error)
 	MarkDepositsSwept(ctx context.Context, chain string, addr, token Address, upToBlock uint64, sweepID int64) error
 	CountSweepsSince(ctx context.Context, chain string, since time.Time) (int, error)
 	PageSweeps(ctx context.Context, page, pageSize int) ([]Sweep, int, error)
@@ -249,6 +275,15 @@ type Store interface {
 	// Chain state
 	ChainState(ctx context.Context, chain string) (*ChainState, error)
 	SaveScanProgress(ctx context.Context, chain string, cursor, head uint64) error
+	// SaveSecondLook moves the position of the second look, provided it is
+	// still where the caller found it.
+	SaveSecondLook(ctx context.Context, chain string, from, to uint64) error
 	SaveHubStatus(ctx context.Context, chain, hubStatusJSON string, operatorBalance decimal.NullDecimal) error
-	RewindCursor(ctx context.Context, chain string, cursor uint64) error
+	// RequestRescan queues blocks [from, to] to be read again, merging with a
+	// range that is still to do. AdvanceRescan records that everything below
+	// `next` is done, provided the range still starts at `from`; it reports
+	// false when someone changed the range in between. ClearRescan drops it.
+	RequestRescan(ctx context.Context, chain string, from, to uint64) error
+	AdvanceRescan(ctx context.Context, chain string, from, next uint64) (moved bool, err error)
+	ClearRescan(ctx context.Context, chain string) error
 }

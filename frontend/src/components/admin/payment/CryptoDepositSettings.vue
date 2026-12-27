@@ -14,7 +14,7 @@
           </div>
           <Toggle v-model="form.enabled" data-testid="crypto-deposit-enabled" />
         </div>
-        <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <label class="block">
             <span class="input-label">{{ t('cryptoDeposit.admin.settings.creditRate') }}</span>
             <input v-model.trim="form.credit_rate" type="text" inputmode="decimal" class="input" data-testid="crypto-deposit-rate-input" />
@@ -29,6 +29,11 @@
             <span class="input-label">{{ t('cryptoDeposit.admin.settings.scanInterval') }}</span>
             <input v-model.number="form.scan_interval_seconds" type="number" min="3" max="300" step="1" class="input" />
             <span class="input-hint">{{ t('cryptoDeposit.admin.settings.scanIntervalHint') }}</span>
+          </label>
+          <label class="block">
+            <span class="input-label">{{ t('cryptoDeposit.admin.settings.addressLimit') }}</span>
+            <input v-model.number="form.address_daily_limit" type="number" min="1" step="1" class="input" data-testid="crypto-deposit-address-limit" />
+            <span class="input-hint">{{ t('cryptoDeposit.admin.settings.addressLimitHint') }}</span>
           </label>
         </div>
       </section>
@@ -178,6 +183,12 @@
             {{ t('cryptoDeposit.admin.settings.rescanButton') }}
           </button>
         </div>
+        <div v-if="rescanRemaining > 0" class="mt-3 flex flex-wrap items-center gap-2 text-sm text-gray-700 dark:text-gray-300" data-testid="crypto-deposit-rescan-running">
+          <span>{{ t('cryptoDeposit.admin.settings.rescanRunning', { count: rescanRemaining.toLocaleString('en-US') }) }}</span>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="rescanning" data-testid="crypto-deposit-rescan-cancel" @click="cancelRescan">
+            {{ t('cryptoDeposit.admin.settings.rescanCancel') }}
+          </button>
+        </div>
       </section>
     </form>
     <TotpStepUpDialog :controller="stepUp" />
@@ -203,8 +214,13 @@ import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 
+withDefaults(defineProps<{
+  /** Blocks of a requested rescan that are still to be read. */
+  rescanRemaining?: number
+}>(), { rescanRemaining: 0 })
+
 const emit = defineEmits<{
-  /** Settings were saved or a rescan was started: status figures are stale. */
+  /** Settings were saved, a rescan was started or cancelled: status figures are stale. */
   (e: 'changed'): void
 }>()
 
@@ -330,6 +346,21 @@ async function rescan() {
   try {
     const res = await adminCryptoDepositAPI.rescan(chain, Math.round(rescanBlocks.value))
     appStore.showSuccess(t('cryptoDeposit.admin.settings.rescanDone', { block: res.data.from_block.toLocaleString('en-US') }))
+    emit('changed')
+  } catch (err: unknown) {
+    appStore.showError(extractApiErrorMessage(err, t('common.error')))
+  } finally {
+    rescanning.value = false
+  }
+}
+
+async function cancelRescan() {
+  const chain = options.value[0]?.chain
+  if (!chain || rescanning.value) return
+  rescanning.value = true
+  try {
+    await adminCryptoDepositAPI.cancelRescan(chain)
+    appStore.showSuccess(t('cryptoDeposit.admin.settings.rescanCancelled'))
     emit('changed')
   } catch (err: unknown) {
     appStore.showError(extractApiErrorMessage(err, t('common.error')))

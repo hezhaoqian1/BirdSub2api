@@ -416,6 +416,12 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 		if err := s.checkRedeemRateLimit(ctx, userID); err != nil {
 			return nil, err
 		}
+		// 链上充值订单的兑换码只由入账流程自己使用，公开兑换接口一律当作不存在：
+		// 既不让任何人兑走别人的充值，也不让人靠抢锁拖住入账。
+		if validCryptoDepositRechargeCode(strings.TrimSpace(code)) {
+			s.incrementRedeemErrorCount(ctx, userID)
+			return nil, ErrRedeemCodeNotFound
+		}
 	}
 
 	// 获取分布式锁，防止同一兑换码并发使用

@@ -25,6 +25,8 @@ var (
 	// ErrNodesBusy: no chain node answered a lookup. Nothing is wrong with the
 	// transaction; the user can simply try again.
 	ErrNodesBusy = errors.New("the chain nodes did not answer")
+	// ErrAddressLimit: today's quota of new deposit addresses is used up.
+	ErrAddressLimit = errors.New("too many new deposit addresses today")
 )
 
 // Reasons Info reports when deposits are not available.
@@ -126,7 +128,10 @@ func (s *Service) networks(cfg Config) []NetworkInfo {
 	return out
 }
 
-// hubVerified reports whether every enabled chain passed a recent self-check.
+// hubVerified reports whether every enabled chain passed a recent self-check
+// and is being scanned. The self-check needs one node, scanning needs two: an
+// address handed out before the scanner has a position could receive money in
+// blocks the scanner will then start behind of.
 func (s *Service) hubVerified(ctx context.Context, cfg Config) (bool, error) {
 	chains := cfg.EnabledChains()
 	if len(chains) == 0 {
@@ -137,7 +142,7 @@ func (s *Service) hubVerified(ctx context.Context, cfg Config) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if state == nil {
+		if state == nil || state.Cursor == 0 {
 			return false, nil
 		}
 		hub := parseHubStatus(state.HubStatus)
@@ -186,9 +191,26 @@ func (s *Service) Info(ctx context.Context, userID int64) (UserInfo, error) {
 		return UserInfo{}, err
 	}
 	if row != nil {
-		info.Address = row.Address.Hex()
+		address, err := s.displayAddress(ctx, *row)
+		if err != nil {
+			return UserInfo{Reason: ReasonUnverified, CreditRate: cfg.CreditRate, MinDeposit: cfg.MinDeposit}, nil
+		}
+		info.Address = address
 	}
 	return info, nil
+}
+
+// displayAddress is the only way an address gets in front of a user. It never
+// returns one that this process cannot derive from the pins: a row that does
+// not match would send the user's money somewhere the forwarder cannot reach,
+// or to whoever edited the database.
+func (s *Service) displayAddress(ctx context.Context, row AddressRow) (string, error) {
+	hub, initCodeHash := s.pins.Hub, s.pins.InitCodeHash
+	if row.Hub != hub || row.InitCodeHash != initCodeHash || !row.genuine() {
+		s.alertTampered(ctx, row)
+		return "", ErrUnavailable
+	}
+	return row.Address.Hex(), nil
 }
 
 // EnsureAddress returns the user's deposit address, creating it on first use.
@@ -210,23 +232,38 @@ func (s *Service) EnsureAddress(ctx context.Context, userID int64) (string, erro
 		return "", ErrUnavailable
 	}
 	hub, initCodeHash := s.pins.Hub, s.pins.InitCodeHash
+	existing, err := s.store.AddressOfUser(ctx, userID, hub)
+	if err != nil {
+		return "", err
+	}
+	if existing == nil {
+		// A new address is watched from now on, in every scan pass. Anyone
+		// with an account can ask for one, so the number issued per day is
+		// capped: enough for any real day, far too few to slow scanning down.
+		cfg, err := s.config(ctx)
+		if err != nil {
+			return "", err
+		}
+		issued, err := s.store.CountAddressesSince(ctx, s.now().Add(-24*time.Hour))
+		if err != nil {
+			return "", err
+		}
+		if issued >= cfg.AddressDailyLimit {
+			s.alert(ctx, true, "address_limit:"+s.dayKey(),
+				"今天新开的充值地址达到上限，已暂停发新地址",
+				fmt.Sprintf("上限：%d 个 / 24 小时，已发：%d 个", cfg.AddressDailyLimit, issued),
+				"说明：已有地址的用户照常充值、照常到账。新用户暂时拿不到地址。",
+				"如果是正常增长，到后台「USDT 充值 → 设置」把上限调高；如果是有人批量注册刷地址，先处理这些账号。")
+			return "", ErrAddressLimit
+		}
+	}
 	row, err := s.store.AllocateAddress(ctx, userID, hub, initCodeHash, func(index uint64) Address {
 		return DepositAddress(hub, initCodeHash, index)
 	})
 	if err != nil {
 		return "", err
 	}
-	// Never show an address that this process cannot re-derive from the pins:
-	// a row that does not match would send the user's money somewhere the
-	// forwarder cannot reach.
-	if row.Hub != hub || row.InitCodeHash != initCodeHash || row.Address != DepositAddress(hub, initCodeHash, row.Index) {
-		s.alert(ctx, true, "address_mismatch:"+fmt.Sprint(row.ID),
-			"充值地址校验失败，已拒绝展示",
-			fmt.Sprintf("用户：#%d，地址记录：#%d", userID, row.ID),
-			"说明：数据库里的地址和按合约算出来的不一致，可能是数据被改动。请检查 crypto_deposit_addresses 表。")
-		return "", ErrUnavailable
-	}
-	return row.Address.Hex(), nil
+	return s.displayAddress(ctx, *row)
 }
 
 func (s *Service) heads(ctx context.Context, chains []string) map[string]uint64 {
@@ -308,7 +345,10 @@ type LookupResult struct {
 
 const (
 	verifyPerMinute = 5
-	lookupTimeout   = 20 * time.Second
+	// verifyPerMinuteAll bounds lookups of all users together, per instance:
+	// each one asks the same free nodes the scanner depends on.
+	verifyPerMinuteAll = 60
+	lookupTimeout      = 20 * time.Second
 )
 
 func (s *Service) allowLookup(userID int64) bool {
@@ -321,11 +361,19 @@ func (s *Service) allowLookup(userID int64) bool {
 			hits = append(hits, at)
 		}
 	}
-	if len(hits) >= verifyPerMinute {
+	recent := s.verifyAll[:0]
+	for _, at := range s.verifyAll {
+		if now.Sub(at) < time.Minute {
+			recent = append(recent, at)
+		}
+	}
+	s.verifyAll = recent
+	if len(hits) >= verifyPerMinute || len(recent) >= verifyPerMinuteAll {
 		s.verifyHits[userID] = hits
 		return false
 	}
 	s.verifyHits[userID] = append(hits, now)
+	s.verifyAll = append(s.verifyAll, now)
 	if len(s.verifyHits) > 5000 {
 		for id, list := range s.verifyHits {
 			if len(list) == 0 || now.Sub(list[len(list)-1]) >= time.Minute {
@@ -456,6 +504,9 @@ func (s *Service) LookupTx(ctx context.Context, userID int64, rawHash string) (L
 		res.Status = LookupNoTransfer
 		return res, nil
 	}
+	if _, err := s.displayAddress(ctx, *mine); err != nil {
+		return res, err
+	}
 	status, err := s.lookup(ctx, cfg, txHash, func(to Address) (*AddressRow, error) {
 		if to == mine.Address {
 			return mine, nil
@@ -487,16 +538,18 @@ func (s *Service) LookupTx(ctx context.Context, userID int64, rawHash string) (L
 
 // ChainStatus is the admin view of one chain.
 type ChainStatus struct {
-	Chain           string    `json:"chain"`
-	Name            string    `json:"name"`
-	Standard        string    `json:"standard"`
-	NativeSymbol    string    `json:"native_symbol"`
-	Enabled         bool      `json:"enabled"`
-	Head            uint64    `json:"head"`
-	Cursor          uint64    `json:"cursor"`
-	Lag             uint64    `json:"lag"`
-	ScannedAt       time.Time `json:"scanned_at"`
-	ScanStale       bool      `json:"scan_stale"`
+	Chain        string    `json:"chain"`
+	Name         string    `json:"name"`
+	Standard     string    `json:"standard"`
+	NativeSymbol string    `json:"native_symbol"`
+	Enabled      bool      `json:"enabled"`
+	Head         uint64    `json:"head"`
+	Cursor       uint64    `json:"cursor"`
+	Lag          uint64    `json:"lag"`
+	ScannedAt    time.Time `json:"scanned_at"`
+	ScanStale    bool      `json:"scan_stale"`
+	// RescanRemaining is how many blocks of an admin's rescan are still to do.
+	RescanRemaining uint64    `json:"rescan_remaining"`
 	Hub             HubStatus `json:"hub"`
 	OperatorBalance string    `json:"operator_balance"`
 	LowGas          bool      `json:"low_gas"`
@@ -564,8 +617,12 @@ func (s *Service) Status(ctx context.Context) (AdminStatus, error) {
 		if state != nil {
 			cs.Head, cs.Cursor, cs.ScannedAt = state.Head, state.Cursor, state.UpdatedAt
 			cs.Lag = saturatingSub(state.Head, state.Cursor)
+			if state.RescanTo > 0 && state.RescanTo >= state.RescanFrom {
+				cs.RescanRemaining = state.RescanTo - state.RescanFrom + 1
+			}
 			cs.Hub = parseHubStatus(state.HubStatus)
-			cs.ScanStale = cc.Enabled && s.now().Sub(state.UpdatedAt) > 2*time.Minute
+			cs.ScanStale = cc.Enabled && (s.now().Sub(state.UpdatedAt) > 2*time.Minute ||
+				s.now().Sub(state.HeadMovedAt) > 2*time.Minute || cs.Lag > maxScanLag)
 			if state.OperatorBalance.Valid {
 				cs.OperatorBalance = state.OperatorBalance.Decimal.Round(6).String()
 				cs.LowGas = state.OperatorBalance.Decimal.LessThan(cfg.LowGas())
@@ -839,7 +896,15 @@ func (s *Service) AdminLookupTx(ctx context.Context, rawHash string) (LookupResu
 		return res, err
 	}
 	status, err := s.lookup(ctx, cfg, txHash, func(to Address) (*AddressRow, error) {
-		return s.store.FindAddress(ctx, to)
+		row, err := s.store.FindAddress(ctx, to)
+		if err != nil || row == nil {
+			return nil, err
+		}
+		if !row.genuine() {
+			s.alertTampered(ctx, *row)
+			return nil, nil
+		}
+		return row, nil
 	})
 	if err != nil {
 		return res, err
@@ -858,8 +923,9 @@ func (s *Service) AdminLookupTx(ctx context.Context, rawHash string) (LookupResu
 // maxRescanBlocks bounds a manual rescan (about five days of BSC).
 const maxRescanBlocks = 1_000_000
 
-// Rescan makes the scanner go over the last `blocks` blocks again. Deposits
-// already recorded are left alone, so this is always safe to run.
+// Rescan queues the last `blocks` blocks to be read again. Deposits already
+// recorded are left alone, and the regular scan carries on meanwhile, so this
+// is always safe to run: new deposits are not kept waiting by it.
 func (s *Service) Rescan(ctx context.Context, chainKey string, blocks uint64) (uint64, error) {
 	if !s.Configured() {
 		return 0, ErrNotConfigured
@@ -878,8 +944,19 @@ func (s *Service) Rescan(ctx context.Context, chainKey string, blocks uint64) (u
 		return 0, errors.New("the scanner has not run on this chain yet")
 	}
 	target := max(saturatingSub(state.Cursor, blocks), 1)
-	if err := s.store.RewindCursor(ctx, chainKey, target); err != nil {
+	if err := s.store.RequestRescan(ctx, chainKey, target, state.Cursor); err != nil {
 		return 0, err
 	}
 	return target, nil
+}
+
+// CancelRescan drops whatever is left of a rescan.
+func (s *Service) CancelRescan(ctx context.Context, chainKey string) error {
+	if !s.Configured() {
+		return ErrNotConfigured
+	}
+	if _, ok := LookupChain(chainKey); !ok {
+		return ErrUnknownChain
+	}
+	return s.store.ClearRescan(ctx, chainKey)
 }

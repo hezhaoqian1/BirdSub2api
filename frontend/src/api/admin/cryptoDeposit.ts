@@ -32,6 +32,8 @@ export interface CryptoChainStatus {
   lag: number
   scanned_at: string
   scan_stale: boolean
+  /** Blocks of a requested rescan that are still to be read; 0 when none is running. */
+  rescan_remaining: number
   hub: CryptoHubStatus
   operator_balance: string
   low_gas: boolean
@@ -87,6 +89,8 @@ export interface CryptoDepositConfig {
   credit_rate: string
   min_deposit: string
   scan_interval_seconds: number
+  /** How many new deposit addresses may be issued per rolling 24 hours. */
+  address_daily_limit: number
   chains: Record<string, CryptoChainConfig>
   sweep: CryptoSweepConfig
 }
@@ -213,6 +217,10 @@ export const adminCryptoDepositAPI = {
 
   rescan(chain: string, blocks: number) {
     return apiClient.post<{ from_block: number }>('/admin/crypto-deposit/rescan', { chain, blocks })
+  },
+
+  cancelRescan(chain: string) {
+    return apiClient.delete<{ cancelled: boolean }>('/admin/crypto-deposit/rescan', { params: { chain } })
   },
 
   /** Test RPC endpoints; the configured ones when `rpc` is empty. */

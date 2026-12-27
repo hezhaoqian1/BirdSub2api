@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS crypto_chain_state (
     chain            VARCHAR(20)    PRIMARY KEY,
     cursor_block     BIGINT         NOT NULL DEFAULT 0,
     head_block       BIGINT         NOT NULL DEFAULT 0,
+    -- When head_block last went up. A node that has stopped syncing keeps
+    -- answering; this is what gives it away.
+    head_moved_at    TIMESTAMPTZ    NOT NULL DEFAULT NOW(),
+    -- Blocks up to here have been read a second time, by another provider.
+    second_block     BIGINT         NOT NULL DEFAULT 0,
+    -- A block range an admin asked to be read again, as far as it is still
+    -- to do (rescan_to = 0: none). Kept apart from the cursor so that new
+    -- deposits are found at once while an old range is being re-read.
+    rescan_from      BIGINT         NOT NULL DEFAULT 0,
+    rescan_to        BIGINT         NOT NULL DEFAULT 0,
     hub_status       JSONB          NOT NULL DEFAULT '{}'::jsonb,
     operator_balance NUMERIC(38,18),
     updated_at       TIMESTAMPTZ    NOT NULL DEFAULT NOW()

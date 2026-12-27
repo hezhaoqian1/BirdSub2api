@@ -168,6 +168,16 @@ func (h *CryptoDepositHandler) Rescan(c *gin.Context) {
 	response.Success(c, gin.H{"from_block": from})
 }
 
+// CancelRescan drops whatever is left of a rescan.
+// DELETE /api/v1/admin/crypto-deposit/rescan?chain=bsc
+func (h *CryptoDepositHandler) CancelRescan(c *gin.Context) {
+	if err := h.service.CancelRescan(c.Request.Context(), strings.TrimSpace(c.Query("chain"))); err != nil {
+		h.fail(c, err)
+		return
+	}
+	response.Success(c, gin.H{"cancelled": true})
+}
+
 type cryptoDepositProbeRequest struct {
 	Chain string   `json:"chain"`
 	RPC   []string `json:"rpc"`

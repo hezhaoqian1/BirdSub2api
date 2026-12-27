@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -31,6 +32,12 @@ type Options struct {
 	AllowPrivateRPC bool
 }
 
+// errHeadStuck: the block two providers agree on has stopped moving.
+var errHeadStuck = errors.New("the newest block two providers agree on has not moved for over a minute")
+
+// errBehind: the scan works but is far from the head.
+var errBehind = errors.New("the scan is behind the chain")
+
 // Service is the deposit engine and the API the handlers call.
 type Service struct {
 	store    Store
@@ -51,16 +58,19 @@ type Service struct {
 	pools       map[string]*RPCPool
 	watch       map[Address]AddressRow // every deposit address, by address
 	watchMaxID  int64
-	watchLoaded bool                 // the first full load has happened
-	fresh       []Address            // addresses first seen since the last scan
 	hubChecked  map[string]time.Time // chain -> last hub self-check
 	hubTrouble  map[string]bool      // chain -> the last self-check found something wrong
 	sweepPlanAt map[string]time.Time // chain -> last time new sweeps were planned
-	sweepReqAt  time.Time            // newest admin sweep request already handled
-	chainIDOK   map[string]time.Time // endpoint -> last time its chain id was verified
-	verifyHits  map[int64][]time.Time
-	alerted     map[string]struct{}  // alert keys already raised by this process
-	firstBadAt  map[string]time.Time // chain -> since when verification is unavailable
+	steps       map[string]uint64    // how many blocks are read in one go, by purpose (see step)
+	secondRetry map[string]time.Time // chain -> no second look before this time
+	minedSeenAt map[int64]time.Time  // sweep -> when its receipt was first seen
+	sweepWaits  map[string]bool      // chain -> the last planning pass ended on something temporary
+	// rescanFailing: chain -> since when an admin's rescan has made no progress.
+	rescanFailing map[string]time.Time
+	verifyHits    map[int64][]time.Time
+	verifyAll     []time.Time          // lookups of all users in the last minute
+	alerted       map[string]struct{}  // alert keys already raised by this process
+	firstBadAt    map[string]time.Time // chain -> since when verification is unavailable
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -78,11 +88,21 @@ const (
 	// shows up within seconds instead of minutes.
 	hubRecheckInterval = 30 * time.Second
 	sweepPlanInterval  = 30 * time.Second
+	// rescanStuckAfter is how long an admin's rescan may fail before it is
+	// reported.
+	rescanStuckAfter = 15 * time.Minute
 	// scanOverlap is how many already-scanned blocks every pass looks at
 	// again, so a deposit that a short reorg moved into them is still found.
 	scanOverlap = 24
-	// newAddressBackfill is how far back a newly issued address is scanned.
-	newAddressBackfill = 2000
+	// watchOverlap is how many of the newest address rows are read again on
+	// every pass: a row can become visible after one with a higher id.
+	watchOverlap = 200
+	// maxScanLag: a scanner this many blocks (nine minutes) behind is late
+	// enough for users to notice, whatever the reason.
+	maxScanLag = 1200
+	// headStuckAfter: BSC makes two blocks a second, so a head that has not
+	// moved for this long is a stuck node, not a quiet chain.
+	headStuckAfter = time.Minute
 	// maxBlocksPerTick bounds one pass while catching up after downtime.
 	maxBlocksPerTick = 6000
 	// recipientsPerQuery bounds the address list of one eth_getLogs.
@@ -101,7 +121,11 @@ func New(opts Options) *Service {
 		hubChecked:      map[string]time.Time{},
 		hubTrouble:      map[string]bool{},
 		sweepPlanAt:     map[string]time.Time{},
-		chainIDOK:       map[string]time.Time{},
+		rescanFailing:   map[string]time.Time{},
+		steps:           map[string]uint64{},
+		secondRetry:     map[string]time.Time{},
+		minedSeenAt:     map[int64]time.Time{},
+		sweepWaits:      map[string]bool{},
 		verifyHits:      map[int64][]time.Time{},
 		alerted:         map[string]struct{}{},
 		firstBadAt:      map[string]time.Time{},
@@ -199,10 +223,6 @@ func (s *Service) RunOnce(ctx context.Context, cfg Config) {
 	}
 	defer release()
 
-	if err := s.refreshWatchList(ctx); err != nil {
-		slog.Warn("[CryptoDeposit] cannot load deposit addresses", "error", err)
-		return
-	}
 	for _, key := range cfg.EnabledChains() {
 		if ctx.Err() != nil {
 			return
@@ -221,32 +241,64 @@ func (s *Service) tickChain(ctx context.Context, cfg Config, chain Chain) error 
 	if s.dueHubCheck(chain.Key) {
 		s.checkHub(ctx, cfg, chain, pool)
 	}
-	var cursor uint64
+	var cursor, lastHead uint64
+	var headMovedAt time.Time
 	if state, err := s.store.ChainState(ctx, chain.Key); err != nil {
 		return err
 	} else if state != nil {
-		cursor = state.Cursor
+		cursor, lastHead, headMovedAt = state.Cursor, state.Head, state.HeadMovedAt
 	}
-	head, err := pool.HeadAtLeast(ctx, cursor)
-	if err != nil {
-		s.noteScanOutage(ctx, chain, err)
-		return fmt.Errorf("read chain head: %w", err)
-	}
-	if head < cursor {
+	head, err := pool.AgreedHead(ctx, cursor)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("read chain head: %w", err)
+	case head < cursor:
 		// Every node is behind what was already scanned. Scanning now would
 		// mean trusting a stale view; wait for them to catch up.
-		err := fmt.Errorf("all nodes are behind block %d (best %d)", cursor, head)
-		s.noteScanOutage(ctx, chain, err)
-		return err
+		err = fmt.Errorf("all nodes are behind block %d (best %d)", cursor, head)
+	default:
+		// The addresses are loaded after the head was read, in this order. An
+		// address missing from the list was issued after that, so whatever it
+		// receives is in blocks above `head`, which later passes will read
+		// with the address on the list. The other way round, a deposit into
+		// an address issued in between would be passed over for good.
+		if err := s.refreshWatchList(ctx); err != nil {
+			return fmt.Errorf("load deposit addresses: %w", err)
+		}
+		var position uint64
+		position, err = s.scan(ctx, cfg, chain, pool, head)
+		switch {
+		case err != nil:
+			err = fmt.Errorf("scan: %w", err)
+		case lastHead > 0 && head <= lastHead && s.now().Sub(headMovedAt) > headStuckAfter:
+			// Everything answers and nothing moves: without this the scanner
+			// would look perfectly healthy while no deposit arrives.
+			err = errHeadStuck
+		case head-position > maxScanLag:
+			err = fmt.Errorf("%w: %d blocks", errBehind, head-position)
+		}
 	}
-	if err := s.scan(ctx, cfg, chain, pool, head); err != nil {
+	confirmHead := head
+	if err != nil {
 		s.noteScanOutage(ctx, chain, err)
-		return fmt.Errorf("scan: %w", err)
+		// Finding new deposits failed; that is no reason to leave the ones
+		// already found unconfirmed, or a forwarding transaction unsettled.
+		// Forwarding goes by the last head a scan saw, which is merely older.
+		// Confirming uses the head only to skip deposits that are plainly too
+		// young (each one is then proven by two providers, whatever the head),
+		// so there the newest head any node reported will do.
+		head = lastHead
+		confirmHead = max(lastHead, pool.highestHeadSeen())
+	} else {
+		s.clearScanOutage(chain.Key)
 	}
-	s.clearScanOutage(chain.Key)
-	s.confirm(ctx, cfg, chain, pool, head)
-	s.sweep(ctx, cfg, chain, pool, head)
-	return nil
+	if confirmHead > 0 {
+		s.confirm(ctx, cfg, chain, pool, confirmHead)
+	}
+	if head > 0 {
+		s.sweep(ctx, cfg, chain, pool, head)
+	}
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -320,42 +372,42 @@ func (s *Service) pool(chain Chain, endpoints []string) *RPCPool {
 
 // refreshWatchList loads addresses issued since the last pass.
 func (s *Service) refreshWatchList(ctx context.Context) error {
+	s.mu.Lock()
+	after := max(s.watchMaxID-watchOverlap, 0)
+	s.mu.Unlock()
 	for {
-		s.mu.Lock()
-		after := s.watchMaxID
-		s.mu.Unlock()
 		rows, err := s.store.AddressesAfter(ctx, after, 1000)
 		if err != nil {
 			return err
 		}
+		var tampered []AddressRow
 		s.mu.Lock()
 		for _, r := range rows {
-			if _, known := s.watch[r.Address]; !known && s.watchLoaded {
-				s.fresh = append(s.fresh, r.Address)
+			after = max(after, r.ID)
+			s.watchMaxID = max(s.watchMaxID, r.ID)
+			if r.genuine() {
+				s.watch[r.Address] = r
+			} else {
+				// Watching it would credit this user for transfers into an
+				// address that is not a deposit address at all.
+				tampered = append(tampered, r)
 			}
-			s.watch[r.Address] = r
-			if r.ID > s.watchMaxID {
-				s.watchMaxID = r.ID
-			}
-		}
-		if len(rows) < 1000 {
-			s.watchLoaded = true
-			s.mu.Unlock()
-			return nil
 		}
 		s.mu.Unlock()
+		for _, r := range tampered {
+			s.alertTampered(ctx, r)
+		}
+		if len(rows) < 1000 {
+			return nil
+		}
 	}
 }
 
-// takeFresh returns the addresses issued since the previous scan and forgets
-// them. The first load after a start returns none: the persisted cursor
-// already covers everything issued before it.
-func (s *Service) takeFresh() []Address {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := s.fresh
-	s.fresh = nil
-	return out
+func (s *Service) alertTampered(ctx context.Context, r AddressRow) {
+	s.alert(ctx, true, "address_mismatch:"+strconv.FormatInt(r.ID, 10),
+		"充值地址校验失败，已停用这个地址",
+		fmt.Sprintf("用户：#%d，地址记录：#%d", r.UserID, r.ID),
+		"说明：数据库里的地址和按合约算出来的不一致，可能是数据被改动。请检查 crypto_deposit_addresses 表。")
 }
 
 func (s *Service) watchSnapshot() (all []Address, byAddr map[Address]AddressRow) {
@@ -407,10 +459,19 @@ func (s *Service) noteScanOutage(ctx context.Context, chain Chain, err error) {
 	}
 	s.mu.Unlock()
 	if s.now().Sub(since) >= 10*time.Minute {
+		reason := truncate(err.Error(), 200)
+		switch {
+		case errors.Is(err, errNoSecondHead):
+			reason = "只有一家节点能正常回答。至少要两家互相印证，才会继续往前扫描和入账。"
+		case errors.Is(err, errHeadStuck):
+			reason = "节点还在应答，但最新区块一直没有变化：多半是其中一家停止同步了，而又没有第三家可以替它。"
+		case errors.Is(err, errBehind):
+			reason = "扫描没有中断，但远远落后于最新区块，还在追（" + reason + "）。如果一直追不上，说明节点太慢或地址太多，需要换更快的节点。"
+		}
 		s.alert(ctx, true, "scan_outage:"+chain.Key+":"+s.now().In(s.loc).Format("2006-01-02T15"),
 			"链上充值扫描中断超过 10 分钟",
 			"网络："+chain.Name,
-			"原因："+truncate(err.Error(), 200),
+			"原因："+reason,
 			"影响：这段时间的充值不会入账；节点恢复后会自动补扫，不会丢。",
 			"处理：到后台「链上充值 → 设置」检查或更换节点。")
 	}
