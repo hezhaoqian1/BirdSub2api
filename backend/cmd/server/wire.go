@@ -12,6 +12,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/cryptodeposit"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
@@ -142,6 +143,7 @@ func provideCleanup(
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
 	securityAlert *service.SecurityAlertService,
+	cryptoDeposit *cryptodeposit.Service,
 	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
@@ -197,6 +199,7 @@ func provideCleanup(
 		backupSvc,
 		paymentOrderExpiry,
 		securityAlert,
+		cryptoDeposit,
 		channelMonitorRunner,
 		channelMonitorV2Aggregator,
 		quotaFlusher,
@@ -254,6 +257,7 @@ func provideAppLifecycle(
 	backupSvc *service.BackupService,
 	paymentOrderExpiry *service.PaymentOrderExpiryService,
 	securityAlert *service.SecurityAlertService,
+	cryptoDeposit *cryptodeposit.Service,
 	channelMonitorRunner *service.ChannelMonitorRunner,
 	channelMonitorV2Aggregator *service.ChannelMonitorV2Aggregator,
 	quotaFlusher *service.UserPlatformQuotaUsageFlusher,
@@ -395,6 +399,12 @@ func provideAppLifecycle(
 		{"PaymentOrderExpiryService", func() error {
 			if paymentOrderExpiry != nil {
 				paymentOrderExpiry.Stop()
+			}
+			return nil
+		}},
+		{"CryptoDepositService", func() error {
+			if cryptoDeposit != nil {
+				cryptoDeposit.Stop()
 			}
 			return nil
 		}},

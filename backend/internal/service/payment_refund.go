@@ -215,6 +215,10 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if !psSliceContains(ok, o.Status) {
 		return nil, nil, infraerrors.BadRequest("INVALID_STATUS", "order status does not allow refund")
 	}
+	// 链上 USDT 充值没有支付网关可以退款：要退只能从冷钱包手动转回，再手动调整余额。
+	if o.PaymentType == CryptoDepositPaymentType {
+		return nil, nil, infraerrors.Forbidden("REFUND_DISABLED", "on-chain USDT deposits cannot be refunded here: send the USDT back from the cold wallet and adjust the balance by hand")
+	}
 	// Check provider instance allows admin refund
 	inst, instErr := s.getRefundOrderProviderInstance(ctx, o)
 	if instErr != nil {

@@ -223,6 +223,7 @@ python -X utf8 scripts/30_cleanup.py
 - [ ] coincoin 关键表行数一致：users、credit_allocations、credit_balances、payment_orders、api_keys（billing_ledger 新库只会多）
 - [ ] 旧应用全部 EXITED/REMOVED，并已断开 GitHub
 - [ ] 按[香港告警手册](../hk-long-entry/ALERTS.md)复核网关开关、可选 CAM 变量、企微投递和心跳。网关两副本只应领取一轮检查。
+- [ ] USDT 充值（如已启用）：四个 `CRYPTO_DEPOSIT_*` 变量随网关变量一起照搬（`CRYPTO_DEPOSIT_OPERATOR_KEY` 是机密，不要出现在日志和记录里）。切换后在后台「订单管理 → USDT 充值」确认：收款合约「校验通过」、归集钱包「可归集」、链上扫描「正常」。停服期间到账的充值不会丢，恢复后自动补扫。说明见 [`docs/crypto-deposit.md`](../../docs/crypto-deposit.md)。
 - [ ] 核对 Git 分支与生产实际 SHA 是否一致；如果分支领先，不要通过推代码测试自动部署，先安排版本发布窗口。
 
 ---

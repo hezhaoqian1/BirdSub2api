@@ -82,12 +82,43 @@ func TestBuildRechargeDigestLine(t *testing.T) {
 	svc, mock, _ := newUserWatchTestService(t, "", "")
 	start := time.Date(2026, 10, 31, 16, 0, 0, 0, time.UTC)
 	end := start.Add(24 * time.Hour)
-	mock.ExpectQuery(regexp.QuoteMeta("FROM payment_orders WHERE")).WithArgs(start, end).
-		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e"}).AddRow(3, 2, 3400.0, 1, 2000.0))
+	mock.ExpectQuery(regexp.QuoteMeta("FROM payment_orders WHERE")).WithArgs(start, end, CryptoDepositPaymentType).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e", "f", "g"}).AddRow(3, 2, 3400.0, 1, 2000.0, 0, 0.0))
 	mock.ExpectQuery(regexp.QuoteMeta("FROM redeem_codes WHERE type = 'admin_balance'")).WithArgs(start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c"}).AddRow(3, 8000.0, -5536.0))
 	line := svc.buildRechargeDigestLine(context.Background(), start, end)
 	require.Equal(t, "充值：在线 3 笔 ¥3400.00（2 人），过期未付 1 笔 ¥2000.00；后台加余额 3 笔 $8000.00（含扣减 $5536.00）", line)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// 链上充值按 USDT 计，不能混进人民币合计里。
+func TestBuildRechargeDigestLineKeepsUSDTApart(t *testing.T) {
+	svc, mock, _ := newUserWatchTestService(t, "", "")
+	start := time.Date(2026, 10, 31, 16, 0, 0, 0, time.UTC)
+	end := start.Add(24 * time.Hour)
+	mock.ExpectQuery(regexp.QuoteMeta("payment_type <> $3 AND status = 'COMPLETED'")).WithArgs(start, end, "usdt").
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c", "d", "e", "f", "g"}).AddRow(1, 1, 100.0, 0, 0.0, 2, 150.5))
+	mock.ExpectQuery(regexp.QuoteMeta("FROM redeem_codes WHERE type = 'admin_balance'")).WithArgs(start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"a", "b", "c"}).AddRow(0, 0.0, 0.0))
+	line := svc.buildRechargeDigestLine(context.Background(), start, end)
+	require.Equal(t, "充值：在线 1 笔 ¥100.00（1 人）；链上 2 笔 150.50 USDT；后台加余额 0 笔 $0.00", line)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestRechargeAlertShowsUSDTForChainDeposits(t *testing.T) {
+	svc, mock, _ := newUserWatchTestService(t, "", "")
+	now := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	mock.ExpectQuery(regexp.QuoteMeta("WHERE o.status = 'COMPLETED'")).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "email", "amount", "pay_amount", "bonus", "payment_type", "order_type", "no", "completed_at", "balance"}).
+			AddRow(int64(12), int64(3), "chain@example.com", 66.5, 10.0, 0.0, "usdt", "balance", "CD-abc", now, 70.0))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO security_alert_events")).
+		WithArgs("recharge:done:12", securityAlertKindRecharge, "info", "用户充值 10.00 USDT", bodyContains{"实付：10.00 USDT（链上充值）", "到账：$66.50"}).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	cfg := DefaultSecurityAlertConfig()
+	cfg.RechargeExpiredNotifyCNY = 0
+	cfg.RechargeStuckMinutes = 0
+	svc.checkRecharges(context.Background(), rechargeTestSnap(cfg))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

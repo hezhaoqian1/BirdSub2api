@@ -8,6 +8,7 @@ import dashboard from './dashboard'
 import channelMonitorV2 from './channelMonitorV2'
 import batchImage from './batchImage'
 import pricingBoard from './pricingBoard'
+import cryptoDeposit from './cryptoDeposit'
 import admin from './admin'
 import misc from './misc'
 
@@ -22,6 +23,7 @@ export default {
   ...channelMonitorV2,
   ...batchImage,
   ...pricingBoard,
+  ...cryptoDeposit,
   admin,
   ...misc,
 }

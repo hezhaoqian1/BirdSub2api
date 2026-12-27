@@ -35,11 +35,21 @@ func rechargePaymentLabel(paymentType string) string {
 		return "微信"
 	case "stripe":
 		return "Stripe"
+	case CryptoDepositPaymentType:
+		return "链上充值"
 	case "":
 		return "未知方式"
 	default:
 		return sanitizeSecurityText(paymentType, 20)
 	}
+}
+
+// rechargeMoney 实付金额的写法：链上充值按 USDT 记，其余按人民币。
+func rechargeMoney(paymentType string, payAmount float64) string {
+	if strings.EqualFold(strings.TrimSpace(paymentType), CryptoDepositPaymentType) {
+		return fmt.Sprintf("%.2f USDT", payAmount)
+	}
+	return fmt.Sprintf("¥%.2f", payAmount)
 }
 
 func rechargeUserLabel(userID int64, email string) string {
@@ -96,7 +106,7 @@ func (s *SecurityAlertService) checkCompletedRecharges(ctx context.Context, now 
 		}
 		lines := []string{
 			"用户：" + rechargeUserLabel(userID, email),
-			fmt.Sprintf("实付：¥%.2f（%s）", payAmount, rechargePaymentLabel(payType)),
+			fmt.Sprintf("实付：%s（%s）", rechargeMoney(payType, payAmount), rechargePaymentLabel(payType)),
 		}
 		if orderType == "" || orderType == "balance" {
 			credit := fmt.Sprintf("到账：$%.2f", amount)
@@ -112,7 +122,7 @@ func (s *SecurityAlertService) checkCompletedRecharges(ctx context.Context, now 
 			DedupeKey: "recharge:done:" + strconv.FormatInt(id, 10),
 			Kind:      securityAlertKindRecharge,
 			Severity:  SecurityAlertInfo,
-			Title:     fmt.Sprintf("用户充值 ¥%.2f", payAmount),
+			Title:     "用户充值 " + rechargeMoney(payType, payAmount),
 			Lines:     lines,
 		})
 	}
@@ -190,7 +200,7 @@ func (s *SecurityAlertService) checkStuckRecharges(ctx context.Context, now time
 		}
 		lines := []string{
 			"用户：" + rechargeUserLabel(userID, email),
-			fmt.Sprintf("实付：¥%.2f（%s），应到账 $%.2f", payAmount, rechargePaymentLabel(payType), amount),
+			fmt.Sprintf("实付：%s（%s），应到账 $%.2f", rechargeMoney(payType, payAmount), rechargePaymentLabel(payType), amount),
 			"付款于 " + formatSecurityTime(paidAt, s.loc) + "，已过 " + formatAlertDuration(now.Sub(paidAt)) + " 仍未到账（订单状态 " + sanitizeSecurityText(status, 20) + "）",
 			"订单：" + rechargeOrderLabel(id, no),
 		}
@@ -202,7 +212,7 @@ func (s *SecurityAlertService) checkStuckRecharges(ctx context.Context, now time
 			DedupeKey: "recharge:stuck:" + strconv.FormatInt(id, 10),
 			Kind:      securityAlertKindRecharge,
 			Severity:  SecurityAlertCritical,
-			Title:     fmt.Sprintf("用户已付款 ¥%.2f 但未到账", payAmount),
+			Title:     "用户已付款 " + rechargeMoney(payType, payAmount) + " 但未到账",
 			Lines:     lines,
 		})
 	}
@@ -214,16 +224,19 @@ func (s *SecurityAlertService) checkStuckRecharges(ctx context.Context, now time
 
 // buildRechargeDigestLine 日报里前一天的充值汇总。
 func (s *SecurityAlertService) buildRechargeDigestLine(ctx context.Context, start, end time.Time) string {
-	var paidCount, paidUsers, expiredCount, adminCount int
-	var paidCNY, expiredCNY, adminAdd, adminSub float64
+	var paidCount, paidUsers, expiredCount, adminCount, usdtCount int
+	var paidCNY, expiredCNY, adminAdd, adminSub, usdtPaid float64
+	// 链上充值的 pay_amount 是 USDT，不能和人民币加在一起，单独统计。
 	if err := s.db.QueryRowContext(ctx, `SELECT
- COUNT(*) FILTER (WHERE status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2),
- COUNT(DISTINCT user_id) FILTER (WHERE status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2),
- COALESCE(SUM(pay_amount) FILTER (WHERE status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2), 0),
- COUNT(*) FILTER (WHERE status = 'EXPIRED' AND created_at >= $1 AND created_at < $2),
- COALESCE(SUM(pay_amount) FILTER (WHERE status = 'EXPIRED' AND created_at >= $1 AND created_at < $2), 0)
+ COUNT(*) FILTER (WHERE payment_type <> $3 AND status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2),
+ COUNT(DISTINCT user_id) FILTER (WHERE payment_type <> $3 AND status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2),
+ COALESCE(SUM(pay_amount) FILTER (WHERE payment_type <> $3 AND status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2), 0),
+ COUNT(*) FILTER (WHERE payment_type <> $3 AND status = 'EXPIRED' AND created_at >= $1 AND created_at < $2),
+ COALESCE(SUM(pay_amount) FILTER (WHERE payment_type <> $3 AND status = 'EXPIRED' AND created_at >= $1 AND created_at < $2), 0),
+ COUNT(*) FILTER (WHERE payment_type = $3 AND status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2),
+ COALESCE(SUM(pay_amount) FILTER (WHERE payment_type = $3 AND status = 'COMPLETED' AND completed_at >= $1 AND completed_at < $2), 0)
  FROM payment_orders WHERE (completed_at >= $1 AND completed_at < $2) OR (created_at >= $1 AND created_at < $2)`,
-		start, end).Scan(&paidCount, &paidUsers, &paidCNY, &expiredCount, &expiredCNY); err != nil {
+		start, end, CryptoDepositPaymentType).Scan(&paidCount, &paidUsers, &paidCNY, &expiredCount, &expiredCNY, &usdtCount, &usdtPaid); err != nil {
 		slog.Warn("[SecurityAlert] recharge digest failed", "error", err)
 		return ""
 	}
@@ -236,6 +249,9 @@ func (s *SecurityAlertService) buildRechargeDigestLine(ctx context.Context, star
 	line := fmt.Sprintf("充值：在线 %d 笔 ¥%.2f（%d 人）", paidCount, paidCNY, paidUsers)
 	if expiredCount > 0 {
 		line += fmt.Sprintf("，过期未付 %d 笔 ¥%.2f", expiredCount, expiredCNY)
+	}
+	if usdtCount > 0 {
+		line += fmt.Sprintf("；链上 %d 笔 %.2f USDT", usdtCount, usdtPaid)
 	}
 	line += fmt.Sprintf("；后台加余额 %d 笔 $%.2f", adminCount, adminAdd)
 	if adminSub < 0 {

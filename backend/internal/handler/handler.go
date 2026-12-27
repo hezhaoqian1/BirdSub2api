@@ -45,6 +45,7 @@ type AdminHandlers struct {
 	AuditLog               *admin.AuditLogHandler
 	SecurityAlert          *admin.SecurityAlertHandler
 	Profit                 *admin.ProfitHandler
+	CryptoDeposit          *admin.CryptoDepositHandler
 }
 
 // Handlers contains all HTTP handlers
@@ -70,6 +71,7 @@ type Handlers struct {
 	AvailableChannel *AvailableChannelHandler
 	ModelPlaza       *ModelPlazaHandler
 	PricingBoard     *PricingBoardHandler
+	CryptoDeposit    *CryptoDepositHandler
 	AsyncImage       *AsyncImageHandler
 	BatchImage       *BatchImageHandler
 }

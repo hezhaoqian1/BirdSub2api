@@ -37,6 +37,7 @@ import adminComplianceAPI from './compliance'
 import auditAPI from './audit'
 import pluginsAPI from './plugins'
 import profitAPI from './profit'
+import adminCryptoDepositAPI from './cryptoDeposit'
 
 /**
  * Unified admin API object for convenient access
@@ -44,6 +45,7 @@ import profitAPI from './profit'
 export const adminAPI = {
   dashboard: dashboardAPI,
   profit: profitAPI,
+  cryptoDeposit: adminCryptoDepositAPI,
   users: usersAPI,
   groups: groupsAPI,
   accounts: accountsAPI,
