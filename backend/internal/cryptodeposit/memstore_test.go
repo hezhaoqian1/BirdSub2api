@@ -203,13 +203,14 @@ func (m *memStore) MarkDepositCredited(_ context.Context, paid Deposit, orderID 
 	return nil
 }
 
-func (m *memStore) MarkDepositStatus(_ context.Context, id int64, status, note string) error {
+func (m *memStore) MarkDepositStatus(_ context.Context, seen Deposit, status, note string) error {
 	if status != StatusBelowMin && status != StatusDropped {
 		return errors.New("refusing status " + status)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if d := m.deposit(id); d != nil && d.Status == StatusConfirming {
+	if d := m.deposit(seen.ID); d != nil && d.Status == StatusConfirming && d.TokenContract == seen.TokenContract &&
+		d.To == seen.To && d.AmountRaw.Cmp(seen.AmountRaw) == 0 && d.BlockHash == seen.BlockHash {
 		d.Status, d.LastError = status, note
 	}
 	return nil

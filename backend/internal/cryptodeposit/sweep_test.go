@@ -671,6 +671,36 @@ func TestChangeOfHubOwnerIsReported(t *testing.T) {
 			t.Fatalf("the alert must name both owners: %q", text)
 		}
 	})
+	t.Run("offer withdrawn", func(t *testing.T) {
+		h := newHarness(t, withChain(func(c *fakeChain) { c.pendingOwner = mustAddr(t, "0x00000000000000000000000000000000000000a1") }))
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.pendingOwner = Address{} })
+		h.run(6 * time.Minute)
+		if a := h.alerts.find("hub_pending_owner:"); a == nil || !strings.Contains(a.Title, "撤回") {
+			t.Fatalf("the withdrawal went unnoticed: %+v", a)
+		}
+	})
+	t.Run("offer accepted", func(t *testing.T) {
+		mine := mustAddr(t, "0x00000000000000000000000000000000000000a1")
+		h := newHarness(t, withChain(func(c *fakeChain) { c.pendingOwner = mine }))
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.owner, c.pendingOwner = mine, Address{} })
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil || h.alerts.find("hub_pending_owner:") != nil {
+			t.Fatalf("one alert about the new owner is enough: %+v", h.alerts.alerts)
+		}
+	})
+	t.Run("after a check that saw no contract", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.hubDeployed = false })
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.hubDeployed, c.owner = true, thief })
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil {
+			t.Fatal("the previous owner was forgotten")
+		}
+	})
 	t.Run("while only one node answers", func(t *testing.T) {
 		h := newHarness(t)
 		h.run(6 * time.Minute)

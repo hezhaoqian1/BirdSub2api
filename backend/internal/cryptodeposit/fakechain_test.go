@@ -372,7 +372,8 @@ type fakeNode struct {
 	// maxRecipients / logsOff reproduce what free nodes do: cap the address
 	// list of one eth_getLogs, or refuse the method altogether.
 	maxRecipients int
-	maxResults    int // refuse to return more logs than this
+	maxResults    int  // refuse to return more logs than this
+	tooMany       bool // refuse every log query as if its answer were too long
 	logsOff       bool
 	chainID       uint64 // answer eth_chainId with this instead of the real one
 	// forged logs and receipts exist only on this node.
@@ -705,6 +706,9 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 	}
 	if n.logHistory > 0 && from+n.logHistory < head {
 		return nil, &fakeRPCError{code: -32000, msg: "history has been pruned for this block"}
+	}
+	if n.tooMany {
+		return nil, &fakeRPCError{code: -32005, msg: "query returned more than 10000 results"}
 	}
 	if n.logsOff {
 		return nil, errors.New("limit exceeded")

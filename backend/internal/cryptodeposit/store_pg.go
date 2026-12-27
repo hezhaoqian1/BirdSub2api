@@ -431,13 +431,15 @@ func (s *PGStore) MarkDepositCredited(ctx context.Context, d Deposit, orderID in
 }
 
 // MarkDepositStatus moves a confirming deposit to below_min or dropped.
-func (s *PGStore) MarkDepositStatus(ctx context.Context, id int64, status, note string) error {
+func (s *PGStore) MarkDepositStatus(ctx context.Context, d Deposit, status, note string) error {
 	if status != StatusBelowMin && status != StatusDropped {
 		return fmt.Errorf("refusing to set deposit status %q", status)
 	}
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE crypto_deposits SET status = $2, last_error = $3, updated_at = NOW()
-		 WHERE id = $1 AND status = 'confirming'`, id, status, truncate(note, 500))
+		 WHERE id = $1 AND status = 'confirming'
+		   AND token_contract = $4 AND to_address = $5 AND amount_raw = $6 AND block_hash = $7`,
+		d.ID, status, truncate(note, 500), d.TokenContract.Lower(), d.To.Lower(), d.AmountRaw.String(), d.BlockHash.Hex())
 	return err
 }
 

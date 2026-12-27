@@ -82,13 +82,74 @@ func TestBlockNoNodeCanReturnIsSkippedForOneAddressOnly(t *testing.T) {
 	}
 }
 
+// A full block of transfers spread over several addresses costs a handful of
+// questions, not one per address.
+func TestFloodCostsFewQuestions(t *testing.T) {
+	h := newHarness(t)
+	var flooded []Address
+	for user := range int64(150) {
+		if a := h.address(100 + user); user%20 == 0 {
+			flooded = append(flooded, a)
+		}
+	}
+	honest := h.address(8)
+	h.run(time.Minute)
+	asked := func() int { return h.a.count("eth_getLogs") + h.b.count("eth_getLogs") }
+	before := asked()
+	for _, a := range flooded {
+		h.flood(a, 23_000/len(flooded), big.NewInt(0))
+		h.chain.mu.Lock()
+		h.chain.head-- // all of it in one block
+		h.chain.mu.Unlock()
+	}
+	h.chain.mine(1)
+	h.pay(honest, "100")
+	h.confirm()
+	wantBalance(t, h, 8, "665.00")
+	if n := asked() - before; n > 60 {
+		t.Fatalf("%d log queries for one flooded block", n)
+	}
+}
+
+// "Too much to return" is only believed when two providers say so.
+func TestOneNodeCannotMakeTheScannerSkipBlocks(t *testing.T) {
+	t.Run("while the other is away", func(t *testing.T) {
+		h := newHarness(t)
+		addr := h.address(7)
+		h.addNode().set(func(n *fakeNode) { n.logsOff = true })
+		h.tick()
+		h.a.set(func(n *fakeNode) { n.tooMany = true })
+		h.b.set(func(n *fakeNode) { n.down = true })
+		h.pay(addr, "100")
+		h.run(2 * time.Minute)
+		h.b.set(func(n *fakeNode) { n.down = false })
+		h.run(5 * time.Minute)
+		wantBalance(t, h, 7, "665.00")
+		if a := h.alerts.find("address_flooded:"); a != nil {
+			t.Fatalf("false alarm: %+v", a)
+		}
+	})
+	t.Run("while the other works", func(t *testing.T) {
+		h := newHarness(t)
+		addr := h.address(7)
+		h.tick()
+		h.a.set(func(n *fakeNode) { n.tooMany = true })
+		h.pay(addr, "100")
+		h.run(10 * time.Minute)
+		wantBalance(t, h, 7, "665.00")
+		if a := h.alerts.find("address_flooded:"); a != nil {
+			t.Fatalf("false alarm: %+v", a)
+		}
+	})
+}
+
 // bloat appends logs to a transaction until no node's receipt can be read.
 func (h *harness) bloat(tx Hash) {
 	h.chain.mu.Lock()
 	defer h.chain.mu.Unlock()
 	r := h.chain.receipts[tx]
 	junk := RPCLog{Address: h.payer.Lower(), Topics: []string{}, Data: "0x", BlockNumber: r.BlockNumber, BlockHash: r.BlockHash, TxHash: r.TxHash}
-	for i := range 40_000 {
+	for i := range 12_000 { // some 3 MiB
 		junk.LogIndex = HexUint64(uint64(1000 + i))
 		r.Logs = append(r.Logs, junk)
 	}
@@ -264,6 +325,30 @@ func TestForgedDepositsAreClosed(t *testing.T) {
 	wantBalance(t, h, 7, "0.00")
 }
 
+// After some days most nodes no longer know a transaction. That must not close
+// a real deposit that is found late.
+func TestOldDepositIsNotOutvotedByForgetfulNodes(t *testing.T) {
+	h := newHarness(t)
+	addr := h.address(7)
+	c := h.addNode()
+	h.tick()
+	tx := h.pay(addr, "100")
+	for _, n := range []*fakeNode{h.b, c} {
+		n.set(func(n *fakeNode) { n.hidden[tx] = true })
+	}
+	h.chain.mine(receiptsKept + 100)
+	if _, err := h.svc.LookupTx(h.ctx(), 7, tx.Hex()); err != nil {
+		t.Fatal(err)
+	}
+	h.run(30 * time.Minute)
+	if d := h.onlyDeposit(); d.Status != StatusConfirming {
+		t.Fatalf("%s: %s", d.Status, d.LastError)
+	}
+	if h.alerts.find("stuck:") == nil {
+		t.Fatal("somebody has to look at it")
+	}
+}
+
 // --- forwarding ---------------------------------------------------------------
 
 func TestOneNodeCannotDeclareAnAddressEmpty(t *testing.T) {
@@ -332,5 +417,50 @@ func TestDepositInTheBlockOfTheSweepIsForwardedToo(t *testing.T) {
 	h.run(30 * time.Minute)
 	if got := h.treasuryBalance(); got != "710" {
 		t.Fatalf("treasury holds %s, the rest was forgotten", got)
+	}
+}
+
+// If only one node ever shows the outcome of a forwarding, the others go on
+// after a while, and the balance decides what became of this one.
+func TestUnsettledForwardingDoesNotBlockTheNext(t *testing.T) {
+	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
+	h.addNode()
+	creditedDeposit(t, h, 7, "10")
+	h.later(sweepPlanInterval + time.Second)
+	tx, err := decodeSignedTx(h.chain.broadcast[0], 56)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.a.set(func(n *fakeNode) {
+		n.forgedReceipts[tx.Hash] = &RPCReceipt{
+			Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
+			TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
+		}
+	})
+	h.run(40 * time.Minute)
+	if s := h.store.allSweeps(); len(s) != 1 || s[0].Status != SweepSent {
+		t.Fatalf("given up too early: %+v", s)
+	}
+	if h.alerts.find("sweep_unsettled:") == nil {
+		t.Fatal("nobody was told")
+	}
+	h.run(10 * time.Minute)
+	if s := h.store.allSweeps(); len(s) != 1 || s[0].Status != SweepFailed || h.onlyDeposit().Swept {
+		t.Fatalf("still waiting: %+v", s)
+	}
+	// In truth it went through later. The balance shows that.
+	h.chain.mu.Lock()
+	h.chain.holdTxs = false
+	h.chain.mu.Unlock()
+	h.chain.minePending()
+	h.pay(h.address(8), "20")
+	h.run(40 * time.Minute)
+	if got := h.treasuryBalance(); got != "30" {
+		t.Fatalf("treasury holds %s", got)
+	}
+	for _, d := range h.store.allDeposits() {
+		if !d.Swept {
+			t.Fatalf("deposit of user %d is not booked as forwarded", d.UserID)
+		}
 	}
 }

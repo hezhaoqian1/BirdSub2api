@@ -376,11 +376,20 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 		waiting := s.now().Sub(s.minedSeenAt[sw.ID])
 		s.mu.Unlock()
 		if waiting > sweepUnsettledAfter {
+			if age > sweepGiveUp {
+				// Do not wait for ever, all later forwards are waiting too.
+				// The deposits stay open: the next round reads the balance
+				// and either finds the address empty or sends again.
+				_ = s.store.FinishSweep(ctx, sw.ID, SweepFailed, sw.Amount, decimal.NullDecimal{}, "no two providers agree on the outcome")
+				s.mu.Lock()
+				delete(s.minedSeenAt, sw.ID)
+				s.mu.Unlock()
+			}
 			s.alert(ctx, false, "sweep_unsettled:"+strconv.FormatInt(sw.ID, 10),
 				"一笔归集已上链，但一直没有两家节点都确认",
 				"网络："+chain.Name,
 				"交易："+chain.ExplorerTx+sw.TxHash.Hex(),
-				"影响：后面的归集都在等它。钱没有丢，充值入账不受影响。",
+				"影响：后面的归集最多等它 45 分钟，之后按链上余额重新判断。钱没有丢，充值入账不受影响。",
 				"处理：到后台「USDT 充值 → 设置」测试节点，换掉连不上、停止同步或不支持「最终确定」查询的节点。")
 		}
 		return

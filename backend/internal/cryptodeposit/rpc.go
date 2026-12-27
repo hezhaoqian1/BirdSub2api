@@ -51,6 +51,10 @@ func isRangeLimit(err error) bool {
 // the same again, here or elsewhere, gives the same.
 var errTooLarge = errors.New("answer too large")
 
+// errTooLargeForAll is errTooLarge from two different providers. Only that is
+// reason enough to give up on a question; one of them may be wrong, or lying.
+var errTooLargeForAll = fmt.Errorf("two providers agree: %w", errTooLarge)
+
 // isResultLimit reports whether a node refused eth_getLogs because of how much
 // there is to return, not because of how many blocks were asked for.
 func isResultLimit(err error) bool {
@@ -151,13 +155,13 @@ const (
 	minLogRange     = 5
 	rpcTimeout      = 12 * time.Second
 	rpcMaxBody      = 8 << 20
-	// logsMaxBody is enough for some 3,000 transfers. Anybody can make a log
-	// answer as long as they like, a few thousand empty transfers to one
-	// deposit address cost next to nothing, so a longer answer is not read to
-	// its end: the question is split instead (see Service.readTransfers).
-	// oneBlockMaxBody is for a question that cannot be split any further, and
-	// more than one block can hold (80M gas is about 14 MiB of transfers).
+	// logsMaxBody and receiptMaxBody are enough for some 3,000 transfers.
+	// Anybody can make an answer longer than that, for next to nothing, so it
+	// is not read to its end. A log query is asked again for fewer blocks (see
+	// Service.readTransfers). oneBlockMaxBody is for a single block, and is
+	// more than one can hold: 80M gas is about 14 MiB of transfers.
 	logsMaxBody     = 2 << 20
+	receiptMaxBody  = 2 << 20
 	oneBlockMaxBody = 32 << 20
 	// rpcUserAgent names the client. Without it Go sends "Go-http-client/…",
 	// which some free endpoints refuse outright (measured: HTTP 403 from one
@@ -771,9 +775,15 @@ func (p *RPCPool) transferLogs(ctx context.Context, second bool, token Address, 
 	return all, nil
 }
 
+// logRefusal is an endpoint that called the answer up to block `end` too large.
+type logRefusal struct {
+	endpoint string
+	end      uint64
+}
+
 func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Address, recipientTopics []string, start, to uint64) ([]RPCLog, uint64, error) {
 	var last error
-	tooLarge := false
+	var tooLarge []logRefusal
 	endpoints := p.Endpoints()
 	if second {
 		if endpoints = p.otherProviders(); len(endpoints) == 0 {
@@ -814,12 +824,17 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Addr
 				Topics: []any{topicTransfer.Hex(), nil, recipientTopics},
 			}
 			maxBody := int64(logsMaxBody)
-			if start == end && len(recipientTopics) == 1 {
+			if start == end {
 				maxBody = oneBlockMaxBody
 			}
 			var logs []RPCLog
 			err := p.callOn(ctx, ep, "eth_getLogs", []any{filter}, &logs, maxBody)
 			if err == nil {
+				for _, r := range tooLarge {
+					if r.end <= end {
+						p.noteFailure(ctx, r.endpoint, errTooLarge) // it was not
+					}
+				}
 				p.markOK(ep)
 				p.noteRangeOK(ep, span, to-start+1 > span)
 				if !second {
@@ -838,15 +853,24 @@ func (p *RPCPool) transferLogsChunk(ctx context.Context, second bool, token Addr
 			if asked := end - start + 1; errors.Is(err, errTimeout) && ctx.Err() == nil && asked > initialLogRange {
 				p.noteRangeRefused(ep, asked)
 			}
-			tooLarge = tooLarge || isResultLimit(err)
+			if isResultLimit(err) {
+				// No reason to avoid this node: it may be right.
+				for _, r := range tooLarge {
+					if operatorFor(r.endpoint, p.allowPrivate) != operatorFor(ep, p.allowPrivate) {
+						return nil, 0, errTooLargeForAll
+					}
+				}
+				tooLarge = append(tooLarge, logRefusal{ep, end})
+				break
+			}
 			p.noteFailure(ctx, ep, err)
 			last = err
 			break
 		}
 	}
 	switch {
-	case tooLarge:
-		return nil, 0, errTooLarge // whatever the others said, asking for less may work
+	case len(tooLarge) > 0:
+		return nil, 0, errTooLarge // whatever failed elsewhere, asking for less may work
 	case last == nil:
 		last = errors.New("no RPC endpoint configured")
 	}
@@ -982,7 +1006,7 @@ func (p *RPCPool) FinalOn(ctx context.Context, endpoint string, block uint64) (b
 // error means the endpoint does not know the transaction.
 func (p *RPCPool) ReceiptOn(ctx context.Context, endpoint string, txHash Hash) (*RPCReceipt, error) {
 	var raw json.RawMessage
-	if err := p.CallOn(ctx, endpoint, "eth_getTransactionReceipt", []any{txHash.Hex()}, &raw); err != nil {
+	if err := p.callOn(ctx, endpoint, "eth_getTransactionReceipt", []any{txHash.Hex()}, &raw, receiptMaxBody); err != nil {
 		if strings.Contains(err.Error(), "empty result") {
 			return nil, nil
 		}

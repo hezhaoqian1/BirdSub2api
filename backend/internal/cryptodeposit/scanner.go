@@ -92,6 +92,18 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 		slog.Warn("[CryptoDeposit] hub self-check could not reach the chain", "chain", chain.Key, "error", err)
 	}
 
+	// Who controlled the hub so far. A result that says nothing about that
+	// must not make us forget it, or the next change would go unnoticed.
+	state, err := s.store.ChainState(ctx, chain.Key)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if state != nil {
+		before := parseHubStatus(state.HubStatus)
+		st.Owner, st.PendingOwner, st.Paused = before.Owner, before.PendingOwner, before.Paused
+	}
+
 	size, err := pool.CodeSize(ctx, hub)
 	if err != nil {
 		fail(err)
@@ -177,18 +189,11 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 
 // checkHubControl reads who controls the hub, and raises an alarm when somebody else takes, or is offered,
 // control of the hub. Its owner cannot redirect money, but can stop forwarding
-// and lock us out, and nobody but us should ever change it. The previous
-// answer is kept while two providers cannot be asked, so that a change made in
-// the meantime is still noticed afterwards.
+// and lock us out, and nobody but us should ever change it. st comes
+// with the previous answers. They are kept while two providers cannot be
+// asked, so that a change made in the meantime is still noticed afterwards.
 func (s *Service) checkHubControl(ctx context.Context, chain Chain, pool *RPCPool, st *HubStatus) {
-	var before HubStatus
-	state, err := s.store.ChainState(ctx, chain.Key)
-	if err != nil {
-		slog.Warn("[CryptoDeposit] cannot read the previous hub status", "chain", chain.Key, "error", err)
-	} else if state != nil {
-		before = parseHubStatus(state.HubStatus)
-	}
-	st.Owner, st.PendingOwner, st.Paused = before.Owner, before.PendingOwner, before.Paused
+	before := *st
 	read := func(selector [4]byte) (string, bool) {
 		w, err := pool.AgreedWord(ctx, s.pins.Hub, EncodeCall(selector), "latest")
 		if err != nil {
@@ -204,7 +209,8 @@ func (s *Service) checkHubControl(ctx context.Context, chain Chain, pool *RPCPoo
 		"如果是你自己操作的：忽略这条。",
 		"如果不是：管理合约的私钥可能泄露了。钱仍然只能进冷钱包，转不到别处，但归集可能被停掉。先到后台关掉「开放 USDT 充值」，再换合约。",
 	}
-	if owner, ok := read(selOwner); ok {
+	owner, ownerKnown := read(selOwner)
+	if ownerKnown {
 		st.Owner = owner
 		if before.Owner != "" && owner != before.Owner {
 			s.alert(ctx, true, "hub_owner:"+chain.Key+":"+strings.ToLower(owner)+":"+s.dayKey(),
@@ -215,14 +221,19 @@ func (s *Service) checkHubControl(ctx context.Context, chain Chain, pool *RPCPoo
 				}, whatToDo...)...)
 		}
 	}
-	if pending, ok := read(selPendingOwner); ok {
+	// An offer also ends when it is accepted. Only the owner tells the two
+	// apart, so without the owner the previous answer stands.
+	if pending, ok := read(selPendingOwner); ok && ownerKnown {
 		st.PendingOwner = pending
-		if before.PendingOwner != "" && pending != before.PendingOwner && pending != (Address{}).Hex() {
+		nobody := (Address{}).Hex()
+		accepted := pending == nobody && owner != before.Owner
+		if before.PendingOwner != "" && pending != before.PendingOwner && !accepted {
+			title, to := "有人在移交收款合约的管理权", "要交给："+pending
+			if pending == nobody {
+				title, to = "有人撤回了收款合约的管理权移交", "原来要交给："+before.PendingOwner
+			}
 			s.alert(ctx, true, "hub_pending_owner:"+chain.Key+":"+strings.ToLower(pending)+":"+s.dayKey(),
-				"有人在移交收款合约的管理权", append([]string{
-					"网络：" + chain.Name,
-					"要交给：" + pending,
-				}, whatToDo...)...)
+				title, append([]string{"网络：" + chain.Name, to}, whatToDo...)...)
 		}
 	}
 }
@@ -483,7 +494,9 @@ type readLogs func(ctx context.Context, token Address, recipients []Address, fro
 // readTransfers stores the transfers of one token into `recipients` in blocks
 // [lo, hi]. Anybody can make the answer longer than we read, by sending a
 // deposit address thousands of empty transfers. Everybody else's deposits must
-// not wait for that, so the question is split until the flood is alone.
+// not wait for that, so the question is split until the flood is alone. What is
+// left is passed over only if two providers refuse it; if one does and the
+// others are away, the scan waits for them.
 func (s *Service) readTransfers(ctx context.Context, job scanJob, read readLogs, token Token, recipients []Address, lo, hi uint64) error {
 	logs, err := read(ctx, token.Contract, recipients, lo, hi)
 	switch {
@@ -499,7 +512,7 @@ func (s *Service) readTransfers(ctx context.Context, job scanJob, read readLogs,
 			return err
 		}
 		return s.readTransfers(ctx, job, read, token, recipients[mid:], lo, hi)
-	case errors.Is(err, errTooLarge):
+	case errors.Is(err, errTooLargeForAll):
 		slog.Warn("[CryptoDeposit] one block holds more transfers to one address than any node returns",
 			"chain", job.chain.Key, "address", recipients[0].Hex(), "block", lo)
 		s.alert(ctx, true, "address_flooded:"+job.chain.Key+":"+s.dayKey(),
@@ -833,8 +846,12 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 		}
 		answered++
 		if receipt == nil {
+			// Many nodes forget transactions after a while. For an old one
+			// "unknown" is no objection to those that still have it.
 			unknown++
-			denies[operator] = true
+			if pool.highestHeadSeen() < d.BlockNumber+receiptsKept {
+				denies[operator] = true
+			}
 			continue
 		}
 		proves, _ := receiptProves(receipt, d)
@@ -876,6 +893,9 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 const (
 	// A deposit no node can find for this long was reorganised away.
 	goneAfter = 20 * time.Minute
+	// receiptsKept is about a day of blocks: every node still has the receipts
+	// of transactions younger than that.
+	receiptsKept = 192_000
 	// A deposit that could not be confirmed this many times is looked at less
 	// often: checking it again and again takes time away from the others.
 	confirmTries = 20
@@ -921,7 +941,7 @@ func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RP
 			s.credit(ctx, cfg, chain, d)
 		case verdictUnreadable:
 			unreadable[d.TxHash] = note
-			_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, note)
+			_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, note)
 			s.alert(ctx, true, "unreadable:"+d.TxHash.Hex(),
 				"一笔充值所在的交易大得不正常，没有自动入账",
 				"用户：#"+strconv.FormatInt(d.UserID, 10),
@@ -931,7 +951,7 @@ func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RP
 				"处理：在浏览器核对这笔交易，确认是真的再手工给用户加余额。")
 		case verdictGone, verdictContradicted:
 			if age >= goneAfter {
-				_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, note)
+				_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, note)
 				s.alert(ctx, false, "dropped:"+strconv.FormatInt(d.ID, 10),
 					"一笔链上充值没有最终上链，未入账",
 					"用户：#"+strconv.FormatInt(d.UserID, 10),
@@ -972,13 +992,13 @@ func depositIdentity(chain string, txHash Hash, logIndex int) string {
 
 func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit) {
 	if d.Amount.LessThan(cfg.MinDepositAmount()) {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusBelowMin, "below the minimum deposit of "+cfg.MinDeposit)
+		_ = s.store.MarkDepositStatus(ctx, d, StatusBelowMin, "below the minimum deposit of "+cfg.MinDeposit)
 		return
 	}
 	rate := cfg.Rate()
 	creditAmount := d.Amount.Mul(rate).Round(2)
 	if creditAmount.Sign() <= 0 {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusBelowMin, "credit rounds to zero")
+		_ = s.store.MarkDepositStatus(ctx, d, StatusBelowMin, "credit rounds to zero")
 		return
 	}
 	if s.orders == nil {
@@ -995,7 +1015,7 @@ func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit
 		return
 	}
 	if paidElsewhere {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, "already credited from another block")
+		_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, "already credited from another block")
 		s.alert(ctx, true, "credited_elsewhere:"+d.TxHash.Hex(),
 			"同一笔交易换了区块又出现，已拦下，没有重复入账",
 			"用户：#"+strconv.FormatInt(d.UserID, 10),

@@ -252,7 +252,9 @@ type Store interface {
 	// MarkDepositCredited closes the row of d, if it still describes the
 	// transfer that was verified and paid.
 	MarkDepositCredited(ctx context.Context, d Deposit, orderID int64, rate, creditAmount decimal.Decimal) error
-	MarkDepositStatus(ctx context.Context, id int64, status, note string) error
+	// MarkDepositStatus closes the row of d without crediting it, if it still
+	// describes the transfer that was checked.
+	MarkDepositStatus(ctx context.Context, d Deposit, status, note string) error
 	NoteDepositFailure(ctx context.Context, id int64, note string) error
 	// CloseBelowMinimum marks every confirming deposit smaller than min, in
 	// blocks up to upToBlock, as below the minimum.

@@ -298,10 +298,18 @@ func TestPGStoreRules(t *testing.T) {
 	if err := store.NoteDepositFailure(ctx, id, strings.Repeat("x", 2000)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkDepositStatus(ctx, id, StatusCredited, ""); err == nil {
+	if err := store.MarkDepositStatus(ctx, list[0], StatusCredited, ""); err == nil {
 		t.Fatal("MarkDepositStatus must not be a way to mark a deposit credited")
 	}
-	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "gone"); err != nil {
+	wrong := list[0]
+	wrong.AmountRaw = big.NewInt(9)
+	if err := store.MarkDepositStatus(ctx, wrong, StatusDropped, "another transfer"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = depositsByStatus(ctx, store, StatusConfirming, 10); len(list) != 1 {
+		t.Fatal("closed a row for the fault of what it said before")
+	}
+	if err := store.MarkDepositStatus(ctx, list[0], StatusDropped, "gone"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpsertDeposit(ctx, moved); err != nil {
@@ -318,10 +326,14 @@ func TestPGStoreRules(t *testing.T) {
 	if _, err := store.UpsertDeposit(ctx, later); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "late"); err != nil {
+	credited, _ := depositsByStatus(ctx, store, StatusCredited, 10)
+	if len(credited) != 1 {
+		t.Fatalf("%+v", credited)
+	}
+	if err := store.MarkDepositStatus(ctx, credited[0], StatusDropped, "late"); err != nil {
 		t.Fatal(err)
 	}
-	credited, _ := depositsByStatus(ctx, store, StatusCredited, 10)
+	credited, _ = depositsByStatus(ctx, store, StatusCredited, 10)
 	if len(credited) != 1 || credited[0].BlockNumber != 103 || credited[0].PaymentOrderID == nil || *credited[0].PaymentOrderID != 77 ||
 		credited[0].CreditAmount.Decimal.String() != "33.25" || credited[0].CreditedAt == nil {
 		t.Fatalf("a credited deposit must be final: %+v", credited)
