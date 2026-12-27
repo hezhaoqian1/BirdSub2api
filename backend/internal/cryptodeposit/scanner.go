@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/big"
@@ -37,12 +38,16 @@ type HubStatus struct {
 	CheckedAt time.Time `json:"checked_at"`
 	// Verified is true only when the on-chain treasury, init code hash and
 	// address derivation all match the pins.
-	Verified           bool     `json:"verified"`
-	Problems           []string `json:"problems"`
-	Treasury           string   `json:"treasury,omitempty"`
-	Owner              string   `json:"owner,omitempty"`
-	Paused             bool     `json:"paused"`
-	OperatorAuthorized bool     `json:"operator_authorized"`
+	Verified bool     `json:"verified"`
+	Problems []string `json:"problems"`
+	Treasury string   `json:"treasury,omitempty"`
+	// Owner and PendingOwner are who controls the hub and who has been
+	// offered control. These two and Paused are as last confirmed by two
+	// providers.
+	Owner              string `json:"owner,omitempty"`
+	PendingOwner       string `json:"pending_owner,omitempty"`
+	Paused             bool   `json:"paused"`
+	OperatorAuthorized bool   `json:"operator_authorized"`
 	// Sweepable is true when the operator may forward every enabled token now.
 	Sweepable bool `json:"sweepable"`
 }
@@ -85,6 +90,18 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 	st := HubStatus{CheckedAt: s.now().UTC()}
 	fail := func(err error) {
 		slog.Warn("[CryptoDeposit] hub self-check could not reach the chain", "chain", chain.Key, "error", err)
+	}
+
+	// Who controlled the hub so far. A result that says nothing about that
+	// must not make us forget it, or the next change would go unnoticed.
+	state, err := s.store.ChainState(ctx, chain.Key)
+	if err != nil {
+		fail(err)
+		return
+	}
+	if state != nil {
+		before := parseHubStatus(state.HubStatus)
+		st.Owner, st.PendingOwner, st.Paused = before.Owner, before.PendingOwner, before.Paused
 	}
 
 	size, err := pool.CodeSize(ctx, hub)
@@ -132,14 +149,7 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 	}
 	st.Verified = len(st.Problems) == 0
 
-	if w, err = s.callWord(ctx, pool, hub, EncodeCall(selOwner)); err == nil {
-		if owner, err := WordAddress(w); err == nil {
-			st.Owner = owner.Hex()
-		}
-	}
-	if w, err = s.callWord(ctx, pool, hub, EncodeCall(selPaused)); err == nil {
-		st.Paused, _ = wordBool(w)
-	}
+	s.checkHubControl(ctx, chain, pool, &st)
 	if st.Paused {
 		st.Problems = append(st.Problems, HubPaused)
 	}
@@ -177,6 +187,57 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 	s.storeHubStatus(ctx, chain, pool, st)
 }
 
+// checkHubControl reads who controls the hub, and raises an alarm when somebody else takes, or is offered,
+// control of the hub. Its owner cannot redirect money, but can stop forwarding
+// and lock us out, and nobody but us should ever change it. st comes
+// with the previous answers. They are kept while two providers cannot be
+// asked, so that a change made in the meantime is still noticed afterwards.
+func (s *Service) checkHubControl(ctx context.Context, chain Chain, pool *RPCPool, st *HubStatus) {
+	before := *st
+	read := func(selector [4]byte) (string, bool) {
+		w, err := pool.AgreedWord(ctx, s.pins.Hub, EncodeCall(selector), "latest")
+		if err != nil {
+			return "", false
+		}
+		a, err := WordAddress(w)
+		return a.Hex(), err == nil
+	}
+	if w, err := pool.AgreedWord(ctx, s.pins.Hub, EncodeCall(selPaused), "latest"); err == nil {
+		st.Paused, _ = wordBool(w)
+	}
+	whatToDo := []string{
+		"如果是你自己操作的：忽略这条。",
+		"如果不是：管理合约的私钥可能泄露了。钱仍然只能进冷钱包，转不到别处，但归集可能被停掉。先到后台关掉「开放 USDT 充值」，再换合约。",
+	}
+	owner, ownerKnown := read(selOwner)
+	if ownerKnown {
+		st.Owner = owner
+		if before.Owner != "" && owner != before.Owner {
+			s.alert(ctx, true, "hub_owner:"+chain.Key+":"+strings.ToLower(owner)+":"+s.dayKey(),
+				"收款合约的管理员换人了", append([]string{
+					"网络：" + chain.Name,
+					"原来：" + before.Owner,
+					"现在：" + owner,
+				}, whatToDo...)...)
+		}
+	}
+	// An offer also ends when it is accepted. Only the owner tells the two
+	// apart, so without the owner the previous answer stands.
+	if pending, ok := read(selPendingOwner); ok && ownerKnown {
+		st.PendingOwner = pending
+		nobody := (Address{}).Hex()
+		accepted := pending == nobody && owner != before.Owner
+		if before.PendingOwner != "" && pending != before.PendingOwner && !accepted {
+			title, to := "有人在移交收款合约的管理权", "要交给："+pending
+			if pending == nobody {
+				title, to = "有人撤回了收款合约的管理权移交", "原来要交给："+before.PendingOwner
+			}
+			s.alert(ctx, true, "hub_pending_owner:"+chain.Key+":"+strings.ToLower(pending)+":"+s.dayKey(),
+				title, append([]string{"网络：" + chain.Name, to}, whatToDo...)...)
+		}
+	}
+}
+
 func (s *Service) storeHubStatus(ctx context.Context, chain Chain, pool *RPCPool, st HubStatus) {
 	balance := decimal.NullDecimal{}
 	if s.pins.Operator != nil {
@@ -202,13 +263,21 @@ func (s *Service) storeHubStatus(ctx context.Context, chain Chain, pool *RPCPool
 			"影响：不再发放新的充值地址，也不会签名归集。已到账的充值不受影响。",
 			"处理：核对环境变量 "+EnvHub+" / "+EnvTreasury+" / "+EnvInitCodeHash+" 是否与部署的合约一致。")
 	}
-	if st.Verified && s.pins.Operator != nil && !st.Sweepable {
+	switch {
+	case st.Verified && st.Paused:
+		s.alert(ctx, true, "hub_paused:"+chain.Key+":"+s.dayKey(),
+			"收款合约被暂停了，自动归集已停",
+			"网络："+chain.Name,
+			"影响：充值照常入账，但钱留在用户充值地址里，不会自动转进冷钱包。",
+			"说明：只有合约管理员能暂停。如果不是你操作的，管理合约的私钥可能泄露了：先到后台关掉「开放 USDT 充值」，再换合约。",
+			"恢复：用合约管理员钱包执行 unpause。")
+	case st.Verified && s.pins.Operator != nil && !st.Sweepable:
 		s.alert(ctx, false, "sweep_paused:"+chain.Key+":"+s.dayKey(),
 			"自动归集暂停：合约上还没给归集钱包授权",
 			"网络："+chain.Name,
 			"问题："+strings.Join(st.Problems, "、"),
 			"影响：充值照常入账，但钱留在用户充值地址里，不会自动转进冷钱包。",
-			"处理：用合约 owner 钱包执行 setOperator（归集钱包）和 setTokenAllowed（代币）；如果是 paused 则执行 unpause。")
+			"处理：用合约 owner 钱包执行 setOperator（归集钱包）和 setTokenAllowed（代币）。")
 	}
 	if balance.Valid && s.pins.Operator != nil && balance.Decimal.LessThan(s.configSnapshot().LowGas()) {
 		s.alert(ctx, false, "low_gas:"+chain.Key+":"+s.dayKey(),
@@ -230,6 +299,17 @@ func (s *Service) configSnapshot() Config {
 // ---------------------------------------------------------------------------
 // Scanning
 // ---------------------------------------------------------------------------
+
+// What a transfer has to look like to be recorded at all. Dust would only fill
+// the table: ten thousand such transfers cost their sender next to nothing.
+// The upper limits are far beyond anything that exists; a node that reports
+// more is making it up, and the database could not store it.
+var (
+	dust        = decimal.RequireFromString("0.01")
+	maxTransfer = decimal.New(1, 15)
+)
+
+const maxBlockNumber = 1 << 40
 
 // transferFromLog validates one Transfer log and turns it into a Deposit for
 // the user who owns the recipient address. ok=false means "not ours / not
@@ -278,17 +358,21 @@ func transferFromLog(chain Chain, token Token, lg RPCLog, watch map[Address]Addr
 		return d, false
 	}
 	blockNumber, err := ParseHexUint64(lg.BlockNumber)
-	if err != nil {
+	if err != nil || blockNumber > maxBlockNumber {
 		return d, false
 	}
 	logIndex, err := ParseHexUint64(lg.LogIndex)
 	if err != nil || logIndex > 1<<30 {
 		return d, false
 	}
+	amount := decimal.NewFromBigInt(raw, -int32(token.Decimals))
+	if amount.LessThan(dust) || amount.GreaterThan(maxTransfer) {
+		return d, false
+	}
 	return Deposit{
 		Chain: chain.Key, TxHash: txHash, LogIndex: int(logIndex), BlockNumber: blockNumber, BlockHash: blockHash,
 		TokenSymbol: token.Symbol, TokenContract: token.Contract, From: from, To: to, UserID: owner.UserID,
-		AmountRaw: raw, Amount: decimal.NewFromBigInt(raw, -int32(token.Decimals)), Status: StatusConfirming,
+		AmountRaw: raw, Amount: amount, Status: StatusConfirming,
 	}, true
 }
 
@@ -333,9 +417,9 @@ type step struct {
 }
 
 var (
-	scanStep   = step{"scan", 25, 800}
-	rescanStep = step{"rescan", 25, 800}
-	secondStep = step{"second look", 10, 200}
+	scanStep   = step{"scan", 1, 800}
+	rescanStep = step{"rescan", 1, 800}
+	secondStep = step{"second look", 1, 200}
 )
 
 func (s *Service) stepSize(chain string, kind step) uint64 {
@@ -397,24 +481,62 @@ func (s *Service) recordTransfers(ctx context.Context, job scanJob, recipients [
 	for _, token := range job.tokens {
 		for start := 0; start < len(recipients); start += recipientsPerQuery {
 			end := min(start+recipientsPerQuery, len(recipients))
-			logs, err := read(ctx, token.Contract, recipients[start:end], lo, hi)
-			if err != nil {
+			if err := s.readTransfers(ctx, job, read, token, recipients[start:end], lo, hi); err != nil {
 				return err
 			}
-			for _, lg := range logs {
-				d, ok := transferFromLog(job.chain, token, lg, job.byAddr)
-				if !ok || d.BlockNumber < lo || d.BlockNumber > hi {
-					continue
-				}
-				inserted, err := s.store.UpsertDeposit(ctx, d)
-				if err != nil {
-					return err
-				}
-				if inserted {
-					slog.Info("[CryptoDeposit] deposit seen", "chain", job.chain.Key, "user", d.UserID,
-						"token", d.TokenSymbol, "amount", d.Amount.String(), "tx", d.TxHash.Hex())
-				}
-			}
+		}
+	}
+	return nil
+}
+
+type readLogs func(ctx context.Context, token Address, recipients []Address, from, to uint64) ([]RPCLog, error)
+
+// readTransfers stores the transfers of one token into `recipients` in blocks
+// [lo, hi]. Anybody can make the answer longer than we read, by sending a
+// deposit address thousands of empty transfers. Everybody else's deposits must
+// not wait for that, so the question is split until the flood is alone. What is
+// left is passed over only if two providers refuse it; if one does and the
+// others are away, the scan waits for them.
+func (s *Service) readTransfers(ctx context.Context, job scanJob, read readLogs, token Token, recipients []Address, lo, hi uint64) error {
+	logs, err := read(ctx, token.Contract, recipients, lo, hi)
+	switch {
+	case errors.Is(err, errTooLarge) && lo < hi:
+		mid := lo + (hi-lo)/2
+		if err := s.readTransfers(ctx, job, read, token, recipients, lo, mid); err != nil {
+			return err
+		}
+		return s.readTransfers(ctx, job, read, token, recipients, mid+1, hi)
+	case errors.Is(err, errTooLarge) && len(recipients) > 1:
+		mid := len(recipients) / 2
+		if err := s.readTransfers(ctx, job, read, token, recipients[:mid], lo, hi); err != nil {
+			return err
+		}
+		return s.readTransfers(ctx, job, read, token, recipients[mid:], lo, hi)
+	case errors.Is(err, errTooLargeForAll):
+		slog.Warn("[CryptoDeposit] one block holds more transfers to one address than any node returns",
+			"chain", job.chain.Key, "address", recipients[0].Hex(), "block", lo)
+		s.alert(ctx, true, "address_flooded:"+job.chain.Key+":"+s.dayKey(),
+			"有人在用海量转账干扰一个充值地址",
+			"网络："+job.chain.Name,
+			"充值地址："+recipients[0].Hex(),
+			fmt.Sprintf("跳过的区块：%d（只跳过这个地址，其他人不受影响）", lo),
+			"处理：如果这个用户说充值没到账，请在后台用交易哈希补查。今天再有同样的情况只记日志，不再提醒。")
+		return nil
+	case err != nil:
+		return err
+	}
+	for _, lg := range logs {
+		d, ok := transferFromLog(job.chain, token, lg, job.byAddr)
+		if !ok || d.BlockNumber < lo || d.BlockNumber > hi {
+			continue
+		}
+		inserted, err := s.store.UpsertDeposit(ctx, d)
+		if err != nil {
+			return err
+		}
+		if inserted {
+			slog.Info("[CryptoDeposit] deposit seen", "chain", job.chain.Key, "user", d.UserID,
+				"token", d.TokenSymbol, "amount", d.Amount.String(), "tx", d.TxHash.Hex())
 		}
 	}
 	return nil
@@ -647,6 +769,7 @@ const (
 	verdictPending                     // not enough answers yet; ask again later
 	verdictGone                        // no node knows the transaction
 	verdictContradicted                // a node has the transaction but not this transfer
+	verdictUnreadable                  // the transaction is too large to be checked
 )
 
 // receiptProves reports whether a receipt contains exactly the transfer the
@@ -698,7 +821,7 @@ func receiptProves(r *RPCReceipt, d Deposit) (proves bool, sameTx bool) {
 // finalized. One node, however honest it looks, is never enough to add
 // balance, and a block that could still be replaced is not either.
 func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool, d Deposit, confirmations uint64) (verdict, string) {
-	agree := map[string]bool{}
+	agree, sees, denies, tooLarge := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	answered, unknown, contradicted, notFinal := 0, 0, 0, 0
 	for _, ep := range pool.Endpoints() {
 		if ctx.Err() != nil {
@@ -712,19 +835,32 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 			continue
 		}
 		receipt, err := pool.ReceiptOn(ctx, ep, d.TxHash)
+		if errors.Is(err, errTooLarge) {
+			if tooLarge[operator] = true; len(tooLarge) >= 2 {
+				return verdictUnreadable, "the transaction is too large to be checked automatically"
+			}
+			continue
+		}
 		if err != nil {
 			continue
 		}
 		answered++
 		if receipt == nil {
+			// Many nodes forget transactions after a while. For an old one
+			// "unknown" is no objection to those that still have it.
 			unknown++
+			if pool.highestHeadSeen() < d.BlockNumber+receiptsKept {
+				denies[operator] = true
+			}
 			continue
 		}
 		proves, _ := receiptProves(receipt, d)
 		if !proves {
 			contradicted++
+			denies[operator] = true
 			continue
 		}
+		sees[operator] = true
 		head, err := pool.BlockNumberOn(ctx, ep)
 		if err != nil || head+1 < d.BlockNumber+confirmations {
 			continue
@@ -741,6 +877,10 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 	switch {
 	case answered >= 2 && unknown == answered:
 		return verdictGone, "no node knows this transaction"
+	case len(denies) >= 2 && len(denies) > len(sees):
+		// Most providers do not have it. One that made it up vouches for it
+		// for ever; its word must not keep the row open.
+		return verdictContradicted, fmt.Sprintf("%d independent nodes do not have this transfer, %d do", len(denies), len(sees))
 	case contradicted > 0 && len(agree) == 0 && answered >= 2 && contradicted+unknown == answered:
 		return verdictContradicted, "nodes report the transaction without this transfer, or in another block"
 	case notFinal > 0:
@@ -753,9 +893,20 @@ func (s *Service) verifyDeposit(ctx context.Context, chain Chain, pool *RPCPool,
 const (
 	// A deposit no node can find for this long was reorganised away.
 	goneAfter = 20 * time.Minute
+	// receiptsKept is about a day of blocks: every node still has the receipts
+	// of transactions younger than that.
+	receiptsKept = 192_000
+	// A deposit that could not be confirmed this many times is looked at less
+	// often: checking it again and again takes time away from the others.
+	confirmTries = 20
+	confirmPause = 30 * time.Second
 	// A deposit stuck unconfirmed for this long is reported once.
 	stuckAfter = 15 * time.Minute
 )
+
+// errDepositChanged means that a deposit row no longer describes the transfer
+// that was verified and paid: a node reported it differently in between.
+var errDepositChanged = errors.New("the deposit row was changed meanwhile")
 
 // confirm credits every recorded deposit that is deep enough and verified.
 func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RPCPool, head uint64) {
@@ -770,26 +921,37 @@ func (s *Service) confirm(ctx context.Context, cfg Config, chain Chain, pool *RP
 			slog.Warn("[CryptoDeposit] cannot close deposits below the minimum", "chain", chain.Key, "error", err)
 		}
 	}
-	pending, err := s.store.DepositsByStatus(ctx, chain.Key, StatusConfirming, 200)
+	pending, err := s.store.DepositsToConfirm(ctx, chain.Key, saturatingSub(head+1, confirmations), 200)
 	if err != nil {
 		slog.Warn("[CryptoDeposit] cannot list confirming deposits", "chain", chain.Key, "error", err)
 		return
 	}
+	unreadable := map[Hash]string{} // one transaction can hold hundreds of deposits: fetch it once
 	for _, d := range pending {
 		if ctx.Err() != nil {
 			return
 		}
-		if head+1 < d.BlockNumber+confirmations {
-			continue
+		v, note := verdictUnreadable, unreadable[d.TxHash]
+		if note == "" {
+			v, note = s.verifyDeposit(ctx, chain, pool, d, confirmations)
 		}
-		v, note := s.verifyDeposit(ctx, chain, pool, d, confirmations)
 		age := s.now().Sub(d.DetectedAt)
 		switch v {
 		case verdictConfirmed:
 			s.credit(ctx, cfg, chain, d)
+		case verdictUnreadable:
+			unreadable[d.TxHash] = note
+			_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, note)
+			s.alert(ctx, true, "unreadable:"+d.TxHash.Hex(),
+				"一笔充值所在的交易大得不正常，没有自动入账",
+				"用户：#"+strconv.FormatInt(d.UserID, 10),
+				"金额："+d.Amount.String()+" "+d.TokenSymbol+"（同一笔交易里可能还有别的）",
+				"交易："+chain.ExplorerTx+d.TxHash.Hex(),
+				"说明：正常转账不会这样，多半是有人故意拖慢入账。钱已经在充值地址里。",
+				"处理：在浏览器核对这笔交易，确认是真的再手工给用户加余额。")
 		case verdictGone, verdictContradicted:
 			if age >= goneAfter {
-				_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, note)
+				_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, note)
 				s.alert(ctx, false, "dropped:"+strconv.FormatInt(d.ID, 10),
 					"一笔链上充值没有最终上链，未入账",
 					"用户：#"+strconv.FormatInt(d.UserID, 10),
@@ -830,13 +992,13 @@ func depositIdentity(chain string, txHash Hash, logIndex int) string {
 
 func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit) {
 	if d.Amount.LessThan(cfg.MinDepositAmount()) {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusBelowMin, "below the minimum deposit of "+cfg.MinDeposit)
+		_ = s.store.MarkDepositStatus(ctx, d, StatusBelowMin, "below the minimum deposit of "+cfg.MinDeposit)
 		return
 	}
 	rate := cfg.Rate()
 	creditAmount := d.Amount.Mul(rate).Round(2)
 	if creditAmount.Sign() <= 0 {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusBelowMin, "credit rounds to zero")
+		_ = s.store.MarkDepositStatus(ctx, d, StatusBelowMin, "credit rounds to zero")
 		return
 	}
 	if s.orders == nil {
@@ -853,7 +1015,7 @@ func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit
 		return
 	}
 	if paidElsewhere {
-		_ = s.store.MarkDepositStatus(ctx, d.ID, StatusDropped, "already credited from another block")
+		_ = s.store.MarkDepositStatus(ctx, d, StatusDropped, "already credited from another block")
 		s.alert(ctx, true, "credited_elsewhere:"+d.TxHash.Hex(),
 			"同一笔交易换了区块又出现，已拦下，没有重复入账",
 			"用户：#"+strconv.FormatInt(d.UserID, 10),
@@ -903,7 +1065,7 @@ func (s *Service) credit(ctx context.Context, cfg Config, chain Chain, d Deposit
 			usedRate = credited.Div(d.Amount).Round(8)
 		}
 	}
-	if err := s.store.MarkDepositCredited(ctx, d.ID, res.OrderID, usedRate, credited); err != nil {
+	if err := s.store.MarkDepositCredited(ctx, d, res.OrderID, usedRate, credited); err != nil {
 		// The balance is in; only our own bookkeeping is behind. The next
 		// pass finds the same order and finishes the row.
 		slog.Error("[CryptoDeposit] credited but could not close the deposit row", "deposit", d.ID, "error", err)

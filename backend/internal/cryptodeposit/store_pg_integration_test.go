@@ -3,6 +3,7 @@ package cryptodeposit
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -30,7 +31,7 @@ func openTestPG(t *testing.T) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schema := fmt.Sprintf("cd_test_%d", time.Now().UnixNano())
+	schema := fmt.Sprintf("cd_test_%d_%d", os.Getpid(), time.Now().UnixNano())
 	if _, err := admin.Exec(`CREATE SCHEMA ` + schema); err != nil {
 		t.Fatalf("create schema: %v", err)
 	}
@@ -263,37 +264,61 @@ func TestPGStoreRules(t *testing.T) {
 	if inserted, err := store.UpsertDeposit(ctx, moved); err != nil || inserted {
 		t.Fatalf("second upsert: %v %v", inserted, err)
 	}
-	list, _ := store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10)
+	list, _ := depositsByStatus(ctx, store, StatusConfirming, 10)
 	if len(list) != 1 || list[0].BlockNumber != 103 || list[0].BlockHash != (Hash{0x13}) || list[0].AmountRaw.Cmp(dep.AmountRaw) != 0 {
 		t.Fatalf("after re-sighting: %+v", list)
 	}
 	id := list[0].ID
-	// The same (tx, log) reported with another amount is not the same transfer.
+	// Reported with another amount, the later report counts: the first one may
+	// have come from a node that made it up.
 	forged := dep
 	forged.AmountRaw, forged.Amount = big.NewInt(9), decimal.RequireFromString("0.000000000000000009")
 	forged.BlockNumber = 999
 	if _, err := store.UpsertDeposit(ctx, forged); err != nil {
 		t.Fatal(err)
 	}
-	if list, _ = store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10); list[0].BlockNumber != 103 {
-		t.Fatal("a conflicting report overwrote the recorded transfer")
+	if list, _ = depositsByStatus(ctx, store, StatusConfirming, 10); len(list) != 1 || list[0].ID != id || list[0].BlockNumber != 999 || list[0].AmountRaw.Int64() != 9 {
+		t.Fatalf("a later report must replace an unproven one: %+v", list)
 	}
-	if err := store.NoteDepositFailure(ctx, id, strings.Repeat("x", 2000)); err != nil {
+	if err := store.MarkDepositCredited(ctx, list[0], 76, decimal.NewFromInt(1), decimal.NewFromInt(1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkDepositStatus(ctx, id, StatusCredited, ""); err == nil {
-		t.Fatal("MarkDepositStatus must not be a way to mark a deposit credited")
-	}
-	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "gone"); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE crypto_deposits SET status = 'confirming', payment_order_id = NULL, credited_at = NULL WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.UpsertDeposit(ctx, moved); err != nil {
 		t.Fatal(err)
 	}
-	if list, _ = store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 10); len(list) != 1 || list[0].FailCount != 1 {
+	if err := store.MarkDepositCredited(ctx, list[0], 76, decimal.NewFromInt(1), decimal.NewFromInt(1)); !errors.Is(err, errDepositChanged) {
+		t.Fatalf("closed a row that no longer describes what was paid: %v", err)
+	}
+	if list, _ = depositsByStatus(ctx, store, StatusConfirming, 10); len(list) != 1 || list[0].AmountRaw.Cmp(dep.AmountRaw) != 0 {
+		t.Fatalf("%+v", list)
+	}
+	if err := store.NoteDepositFailure(ctx, id, strings.Repeat("x", 2000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkDepositStatus(ctx, list[0], StatusCredited, ""); err == nil {
+		t.Fatal("MarkDepositStatus must not be a way to mark a deposit credited")
+	}
+	wrong := list[0]
+	wrong.AmountRaw = big.NewInt(9)
+	if err := store.MarkDepositStatus(ctx, wrong, StatusDropped, "another transfer"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = depositsByStatus(ctx, store, StatusConfirming, 10); len(list) != 1 {
+		t.Fatal("closed a row for the fault of what it said before")
+	}
+	if err := store.MarkDepositStatus(ctx, list[0], StatusDropped, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertDeposit(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = depositsByStatus(ctx, store, StatusConfirming, 10); len(list) != 1 || list[0].FailCount != 0 {
 		t.Fatalf("a dropped deposit seen again must wait for confirmation again: %+v", list)
 	}
-	if err := store.MarkDepositCredited(ctx, id, 77, decimal.RequireFromString("6.65"), decimal.RequireFromString("33.25")); err != nil {
+	if err := store.MarkDepositCredited(ctx, list[0], 77, decimal.RequireFromString("6.65"), decimal.RequireFromString("33.25")); err != nil {
 		t.Fatal(err)
 	}
 	later := moved
@@ -301,10 +326,14 @@ func TestPGStoreRules(t *testing.T) {
 	if _, err := store.UpsertDeposit(ctx, later); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkDepositStatus(ctx, id, StatusDropped, "late"); err != nil {
+	credited, _ := depositsByStatus(ctx, store, StatusCredited, 10)
+	if len(credited) != 1 {
+		t.Fatalf("%+v", credited)
+	}
+	if err := store.MarkDepositStatus(ctx, credited[0], StatusDropped, "late"); err != nil {
 		t.Fatal(err)
 	}
-	credited, _ := store.DepositsByStatus(ctx, ChainBSC, StatusCredited, 10)
+	credited, _ = depositsByStatus(ctx, store, StatusCredited, 10)
 	if len(credited) != 1 || credited[0].BlockNumber != 103 || credited[0].PaymentOrderID == nil || *credited[0].PaymentOrderID != 77 ||
 		credited[0].CreditAmount.Decimal.String() != "33.25" || credited[0].CreditedAt == nil {
 		t.Fatalf("a credited deposit must be final: %+v", credited)
@@ -364,13 +393,13 @@ func TestPGStoreRules(t *testing.T) {
 	if err := store.FinishSweep(ctx, second, SweepConfirmed, sw.Amount, fee, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 102, second); err != nil {
+	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 103, second); err != nil {
 		t.Fatal(err)
 	}
 	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 1 {
-		t.Fatal("a deposit mined after the sweep's block was marked forwarded")
+		t.Fatal("a deposit in the sweep's own block may have come after it")
 	}
-	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 103, second); err != nil {
+	if err := store.MarkDepositsSwept(ctx, ChainBSC, byUser[100], token, 104, second); err != nil {
 		t.Fatal(err)
 	}
 	if cands, _ := store.SweepCandidates(ctx, ChainBSC, hub, time.Now().Add(time.Hour), time.Now().Add(time.Hour), 10); len(cands) != 0 {
@@ -496,16 +525,16 @@ func TestPGStoreRules(t *testing.T) {
 	if n, err := store.CloseBelowMinimum(ctx, ChainBSC, decimal.NewFromInt(1), 5000, "too small"); err != nil || n != 1 {
 		t.Fatalf("CloseBelowMinimum closed %d rows, %v", n, err)
 	}
-	open, err := store.DepositsByStatus(ctx, ChainBSC, StatusConfirming, 100)
+	open, err := depositsByStatus(ctx, store, StatusConfirming, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var largeID int64
+	var largeRow Deposit
 	stillOpen := map[Hash]bool{}
 	for _, d := range open {
 		stillOpen[d.TxHash] = true
 		if d.TxHash == large.TxHash {
-			largeID = d.ID
+			largeRow = d
 		}
 	}
 	if !stillOpen[large.TxHash] || stillOpen[small.TxHash] || !stillOpen[later.TxHash] {
@@ -515,7 +544,7 @@ func TestPGStoreRules(t *testing.T) {
 	if paid, err := store.CreditedInAnotherBlock(ctx, ChainBSC, large.TxHash, otherBlock); err != nil || paid {
 		t.Fatalf("not credited yet: %v %v", paid, err)
 	}
-	if err := store.MarkDepositCredited(ctx, largeID, 9001, decimal.RequireFromString("6.65"), decimal.RequireFromString("6.65")); err != nil {
+	if err := store.MarkDepositCredited(ctx, largeRow, 9001, decimal.RequireFromString("6.65"), decimal.RequireFromString("6.65")); err != nil {
 		t.Fatal(err)
 	}
 	if paid, err := store.CreditedInAnotherBlock(ctx, ChainBSC, large.TxHash, otherBlock); err != nil || !paid {
@@ -545,4 +574,12 @@ func (d Deposit) indexOf(rows []*AddressRow) uint64 {
 
 func big10(exp int64) *big.Int {
 	return new(big.Int).Exp(big.NewInt(10), big.NewInt(exp), nil)
+}
+
+func depositsByStatus(ctx context.Context, s *PGStore, status string, limit int) ([]Deposit, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+depositColumns+` FROM crypto_deposits d WHERE d.status = $1 ORDER BY d.id LIMIT $2`, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	return collectDeposits(rows)
 }

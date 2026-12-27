@@ -2,6 +2,7 @@ package cryptodeposit
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 )
@@ -181,7 +182,7 @@ func TestSweepGuards(t *testing.T) {
 		},
 		"hub paused": {
 			opts:      []harnessOption{withChain(func(c *fakeChain) { c.paused = true })},
-			wantAlert: "sweep_paused:",
+			wantAlert: "hub_paused:",
 		},
 		"automatic forwarding switched off": {
 			opts: []harnessOption{withConfig(func(c *Config) { c.Sweep.Auto = false })},
@@ -464,7 +465,8 @@ func TestSweepIsBookedOnlyOnceFinal(t *testing.T) {
 }
 
 // A successful transaction without the contract's own event moved nothing.
-// Here one node makes the receipt up; the money is still at the address.
+// Here the receipts are made up; the money is still at the address. One node
+// alone settles nothing at all.
 func TestSweepWithoutProofIsNotBookedAsForwarded(t *testing.T) {
 	h := newHarness(t, withChain(func(c *fakeChain) { c.holdTxs = true }))
 	creditedDeposit(t, h, 7, "10")
@@ -473,12 +475,16 @@ func TestSweepWithoutProofIsNotBookedAsForwarded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.a.set(func(n *fakeNode) {
-		n.forgedReceipts[tx.Hash] = &RPCReceipt{
-			Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
-			TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
-		}
-	})
+	empty := &RPCReceipt{
+		Status: "0x1", BlockNumber: HexUint64(h.chain.head), BlockHash: h.chain.blockHash(h.chain.head).Hex(),
+		TxHash: tx.Hash.Hex(), GasUsed: "0xd9a0", EffectiveGasPrice: "0x2faf080",
+	}
+	h.a.set(func(n *fakeNode) { n.forgedReceipts[tx.Hash] = empty })
+	h.tick()
+	if s := h.store.allSweeps()[0]; s.Status != SweepSent {
+		t.Fatalf("status %q on the word of one node", s.Status)
+	}
+	h.b.set(func(n *fakeNode) { n.forgedReceipts[tx.Hash] = empty })
 	h.tick()
 	if s := h.store.allSweeps()[0]; s.Status != SweepFailed {
 		t.Fatalf("status %q", s.Status)
@@ -628,4 +634,96 @@ func TestLateMinedSweepRaisesNoAlert(t *testing.T) {
 	if h.store.allSweeps()[0].Status != SweepConfirmed {
 		t.Fatalf("status %q", h.store.allSweeps()[0].Status)
 	}
+}
+
+// Whoever owns the hub can stop forwarding and lock us out. A change of owner
+// must be noticed, however it comes about, and a single node must not be able
+// to cause a false alarm.
+func TestChangeOfHubOwnerIsReported(t *testing.T) {
+	thief := mustAddr(t, "0x000000000000000000000000000000000000bad0")
+	if selPendingOwner != [4]byte{0xe3, 0x0c, 0x39, 0x78} { // cast sig "pendingOwner()"
+		t.Fatalf("selector %x", selPendingOwner)
+	}
+	set := func(h *harness, f func(c *fakeChain)) {
+		h.chain.mu.Lock()
+		f(h.chain)
+		h.chain.mu.Unlock()
+	}
+	t.Run("taken over", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") != nil || h.alerts.find("hub_pending_owner:") != nil {
+			t.Fatalf("nothing has changed: %+v", h.alerts.alerts)
+		}
+		set(h, func(c *fakeChain) { c.pendingOwner = thief })
+		h.run(6 * time.Minute)
+		if a := h.alerts.find("hub_pending_owner:"); a == nil || !a.Critical || !strings.Contains(strings.Join(a.Lines, " "), thief.Hex()) {
+			t.Fatalf("the offer went unnoticed: %+v", a)
+		}
+		old := h.chain.owner
+		set(h, func(c *fakeChain) { c.owner, c.pendingOwner = thief, Address{} })
+		h.run(6 * time.Minute)
+		a := h.alerts.find("hub_owner:")
+		if a == nil || !a.Critical {
+			t.Fatalf("the takeover went unnoticed: %+v", a)
+		}
+		if text := strings.Join(a.Lines, " "); !strings.Contains(text, thief.Hex()) || !strings.Contains(text, old.Hex()) {
+			t.Fatalf("the alert must name both owners: %q", text)
+		}
+	})
+	t.Run("offer withdrawn", func(t *testing.T) {
+		h := newHarness(t, withChain(func(c *fakeChain) { c.pendingOwner = mustAddr(t, "0x00000000000000000000000000000000000000a1") }))
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.pendingOwner = Address{} })
+		h.run(6 * time.Minute)
+		if a := h.alerts.find("hub_pending_owner:"); a == nil || !strings.Contains(a.Title, "撤回") {
+			t.Fatalf("the withdrawal went unnoticed: %+v", a)
+		}
+	})
+	t.Run("offer accepted", func(t *testing.T) {
+		mine := mustAddr(t, "0x00000000000000000000000000000000000000a1")
+		h := newHarness(t, withChain(func(c *fakeChain) { c.pendingOwner = mine }))
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.owner, c.pendingOwner = mine, Address{} })
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil || h.alerts.find("hub_pending_owner:") != nil {
+			t.Fatalf("one alert about the new owner is enough: %+v", h.alerts.alerts)
+		}
+	})
+	t.Run("after a check that saw no contract", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.hubDeployed = false })
+		h.run(6 * time.Minute)
+		set(h, func(c *fakeChain) { c.hubDeployed, c.owner = true, thief })
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil {
+			t.Fatal("the previous owner was forgotten")
+		}
+	})
+	t.Run("while only one node answers", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		h.b.set(func(n *fakeNode) { n.down = true })
+		set(h, func(c *fakeChain) { c.owner = thief })
+		h.run(11 * time.Minute)
+		if h.alerts.find("hub_owner:") != nil {
+			t.Fatal("one node is not enough for this alarm")
+		}
+		h.b.set(func(n *fakeNode) { n.down = false })
+		h.run(11 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil {
+			t.Fatal("the change was forgotten while the second node was away")
+		}
+	})
+	t.Run("one node lies", func(t *testing.T) {
+		h := newHarness(t)
+		h.addNode()
+		h.run(6 * time.Minute)
+		h.a.set(func(n *fakeNode) { n.ownerSays = thief })
+		h.run(11 * time.Minute)
+		if a := h.alerts.find("hub_owner:"); a != nil {
+			t.Fatalf("false alarm: %+v", a)
+		}
+	})
 }

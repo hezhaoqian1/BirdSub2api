@@ -65,7 +65,7 @@ export default {
     statusHint: {
       confirming: '{current}/{required} block confirmations, credited automatically when complete',
       below_min: 'Below the minimum deposit, not credited.',
-      dropped: 'This transaction was reverted on chain and was not credited.'
+      dropped: 'This transaction could not be verified on chain and was not credited. Contact support if you have questions.'
     },
     lookup: {
       title: 'Sent a transfer but it is not listed?',

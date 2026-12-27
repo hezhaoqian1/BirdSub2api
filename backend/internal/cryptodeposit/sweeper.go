@@ -178,6 +178,17 @@ func (s *Service) planSweep(ctx context.Context, cfg Config, chain Chain, pool *
 			slog.Warn("[CryptoDeposit] cannot read deposit address balance", "address", c.Address.Hex(), "error", err)
 			return false, false
 		}
+		if rawBalance.Sign() == 0 {
+			// Do not take one provider's word for it: the deposits would be
+			// closed with the money still there.
+			w, err := pool.AgreedWord(ctx, c.TokenContract, EncodeCall(selBalanceOf, AddressWord(c.Address)), HexUint64(head))
+			if err != nil {
+				slog.Warn("[CryptoDeposit] no second node confirms that a deposit address is empty", "address", c.Address.Hex(), "error", err)
+				deferred = true
+				continue
+			}
+			rawBalance = wordBig(w)
+		}
 		balance := decimal.NewFromBigInt(rawBalance, -int32(token.Decimals))
 		if rawBalance.Sign() == 0 {
 			// Already moved (a rescue from the cold wallet, or an earlier
@@ -353,13 +364,11 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 		return
 	}
 
-	blockNumber, err := ParseHexUint64(receipt.BlockNumber)
-	if err != nil {
-		return
-	}
-	// A block that can still be replaced proves nothing yet. Look again on
-	// the next pass; finality takes a second or two.
-	if final, err := pool.Final(ctx, blockNumber); err != nil || !final {
+	// One node's word settles nothing: the deposits would be closed with the
+	// money still in the address. And a block that can still be replaced proves
+	// nothing yet. Look again on the next pass; finality takes a second or two.
+	receipt, blockNumber, agreed := s.agreedReceipt(ctx, pool, sw)
+	if !agreed {
 		s.mu.Lock()
 		if s.minedSeenAt[sw.ID].IsZero() {
 			s.minedSeenAt[sw.ID] = s.now()
@@ -367,12 +376,21 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 		waiting := s.now().Sub(s.minedSeenAt[sw.ID])
 		s.mu.Unlock()
 		if waiting > sweepUnsettledAfter {
+			if age > sweepGiveUp {
+				// Do not wait for ever, all later forwards are waiting too.
+				// The deposits stay open: the next round reads the balance
+				// and either finds the address empty or sends again.
+				_ = s.store.FinishSweep(ctx, sw.ID, SweepFailed, sw.Amount, decimal.NullDecimal{}, "no two providers agree on the outcome")
+				s.mu.Lock()
+				delete(s.minedSeenAt, sw.ID)
+				s.mu.Unlock()
+			}
 			s.alert(ctx, false, "sweep_unsettled:"+strconv.FormatInt(sw.ID, 10),
-				"一笔归集已上链，但节点一直说它还没最终确定",
+				"一笔归集已上链，但一直没有两家节点都确认",
 				"网络："+chain.Name,
 				"交易："+chain.ExplorerTx+sw.TxHash.Hex(),
-				"影响：后面的归集都在等它。钱没有丢，充值入账不受影响。",
-				"处理：到后台「USDT 充值 → 设置」测试节点，换掉不支持「最终确定」查询或停止同步的节点。")
+				"影响：后面的归集最多等它 45 分钟，之后按链上余额重新判断。钱没有丢，充值入账不受影响。",
+				"处理：到后台「USDT 充值 → 设置」测试节点，换掉连不上、停止同步或不支持「最终确定」查询的节点。")
 		}
 		return
 	}
@@ -416,6 +434,41 @@ func (s *Service) settleSweep(ctx context.Context, chain Chain, pool *RPCPool, s
 	}
 	slog.Info("[CryptoDeposit] sweep confirmed", "chain", chain.Key, "address", sw.Address.Hex(),
 		"amount", amount.String(), "tx", sw.TxHash.Hex())
+}
+
+// agreedReceipt returns the receipt of a forwarding transaction, and its block,
+// once two providers show the same outcome in a block that both call final.
+func (s *Service) agreedReceipt(ctx context.Context, pool *RPCPool, sw Sweep) (*RPCReceipt, uint64, bool) {
+	saidBy := map[string]map[string]bool{}
+	for _, ep := range pool.Endpoints() {
+		if ctx.Err() != nil {
+			return nil, 0, false
+		}
+		if pool.verifyChain(ctx, ep) != nil {
+			continue
+		}
+		receipt, err := pool.ReceiptOn(ctx, ep, sw.TxHash)
+		if err != nil || receipt == nil {
+			continue
+		}
+		block, err := ParseHexUint64(receipt.BlockNumber)
+		if err != nil {
+			continue
+		}
+		if final, err := pool.FinalOn(ctx, ep, block); err != nil || !final {
+			continue
+		}
+		swept, _ := sweptAmountFromReceipt(receipt, sw)
+		outcome := fmt.Sprintf("%s %d %s %v", receipt.Status, block, strings.ToLower(receipt.BlockHash), swept)
+		if saidBy[outcome] == nil {
+			saidBy[outcome] = map[string]bool{}
+		}
+		saidBy[outcome][operatorFor(ep, s.allowPrivateRPC)] = true
+		if len(saidBy[outcome]) >= 2 {
+			return receipt, block, true
+		}
+	}
+	return nil, 0, false
 }
 
 // sweptAmountFromReceipt reads the amount out of the hub's DepositSweptERC20

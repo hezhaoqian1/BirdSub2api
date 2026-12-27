@@ -30,6 +30,7 @@ type fakeChain struct {
 	hubDeployed  bool
 	treasury     Address
 	owner        Address
+	pendingOwner Address
 	initCodeHash Hash
 	paused       bool
 	operators    map[Address]bool
@@ -345,6 +346,7 @@ type fakeNode struct {
 	delay                                    time.Duration // how long eth_getLogs takes
 	chokesAbove                              uint64        // eth_getLogs over more blocks than this never finishes
 	losesAnswers                             bool          // broadcasts are carried out, the answer is lost
+	ownerSays                                Address       // answers owner() with this
 	// ahead makes the node claim this many blocks that do not exist yet (a
 	// node on a fork or another network, or one that simply lies).
 	ahead uint64
@@ -370,12 +372,16 @@ type fakeNode struct {
 	// maxRecipients / logsOff reproduce what free nodes do: cap the address
 	// list of one eth_getLogs, or refuse the method altogether.
 	maxRecipients int
+	maxResults    int  // refuse to return more logs than this
+	tooMany       bool // refuse every log query as if its answer were too long
 	logsOff       bool
 	chainID       uint64 // answer eth_chainId with this instead of the real one
 	// forged logs and receipts exist only on this node.
 	forgedLogs     []RPCLog
 	forgedReceipts map[Hash]*RPCReceipt
 	hidden         map[Hash]bool // transactions this node claims not to know
+	zeroBalances   bool          // every token balance is zero, says this node
+	tamper         func(RPCLog) RPCLog
 	calls          map[string]int
 	logSpans       []uint64
 	userAgents     map[string]bool // every User-Agent this node was sent
@@ -622,7 +628,12 @@ func (n *fakeNode) ethCall(to Address, data []byte, view uint64) (any, error) {
 		case selInitCodeHash:
 			return word(c.initCodeHash), nil
 		case selOwner:
+			if n.ownerSays != (Address{}) {
+				return word(AddressWord(n.ownerSays)), nil
+			}
 			return word(AddressWord(c.owner)), nil
+		case selPendingOwner:
+			return word(AddressWord(c.pendingOwner)), nil
 		case selPaused:
 			return boolWord(c.paused), nil
 		case selEnforceTokenAllowlist:
@@ -639,6 +650,9 @@ func (n *fakeNode) ethCall(to Address, data []byte, view uint64) (any, error) {
 		return nil, &fakeRPCError{code: 3, msg: "execution reverted"}
 	}
 	if sel == selBalanceOf {
+		if n.zeroBalances {
+			return word(Hash{}), nil
+		}
 		holder, _ := WordAddress(arg())
 		bal := new(big.Int).Set(c.balance(to, holder))
 		// Transfers in blocks after `view` have not happened yet as far as
@@ -693,6 +707,9 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 	if n.logHistory > 0 && from+n.logHistory < head {
 		return nil, &fakeRPCError{code: -32000, msg: "history has been pruned for this block"}
 	}
+	if n.tooMany {
+		return nil, &fakeRPCError{code: -32005, msg: "query returned more than 10000 results"}
+	}
 	if n.logsOff {
 		return nil, errors.New("limit exceeded")
 	}
@@ -726,7 +743,13 @@ func (n *fakeNode) getLogs(params []json.RawMessage, head uint64) (any, error) {
 		if len(lg.Topics) != 3 || lg.Topics[0] != topic0 || !wanted[lg.Topics[2]] {
 			continue
 		}
+		if n.tamper != nil {
+			lg = n.tamper(lg)
+		}
 		out = append(out, lg)
+	}
+	if n.maxResults > 0 && len(out) > n.maxResults {
+		return nil, &fakeRPCError{code: -32005, msg: fmt.Sprintf("query returned more than %d results", n.maxResults)}
 	}
 	return out, nil
 }
