@@ -30,6 +30,7 @@ type fakeChain struct {
 	hubDeployed  bool
 	treasury     Address
 	owner        Address
+	pendingOwner Address
 	initCodeHash Hash
 	paused       bool
 	operators    map[Address]bool
@@ -345,6 +346,7 @@ type fakeNode struct {
 	delay                                    time.Duration // how long eth_getLogs takes
 	chokesAbove                              uint64        // eth_getLogs over more blocks than this never finishes
 	losesAnswers                             bool          // broadcasts are carried out, the answer is lost
+	ownerSays                                Address       // answers owner() with this
 	// ahead makes the node claim this many blocks that do not exist yet (a
 	// node on a fork or another network, or one that simply lies).
 	ahead uint64
@@ -622,7 +624,12 @@ func (n *fakeNode) ethCall(to Address, data []byte, view uint64) (any, error) {
 		case selInitCodeHash:
 			return word(c.initCodeHash), nil
 		case selOwner:
+			if n.ownerSays != (Address{}) {
+				return word(AddressWord(n.ownerSays)), nil
+			}
 			return word(AddressWord(c.owner)), nil
+		case selPendingOwner:
+			return word(AddressWord(c.pendingOwner)), nil
 		case selPaused:
 			return boolWord(c.paused), nil
 		case selEnforceTokenAllowlist:

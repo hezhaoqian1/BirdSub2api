@@ -174,6 +174,7 @@ var (
 	selEnforceTokenAllowlist = Selector("enforceTokenAllowlist()")
 	selPaused                = Selector("paused()")
 	selOwner                 = Selector("owner()")
+	selPendingOwner          = Selector("pendingOwner()")
 	selPredictDepositAddress = Selector("predictDepositAddress(bytes32)")
 	selBalanceOf             = Selector("balanceOf(address)")
 	selDecimals              = Selector("decimals()")

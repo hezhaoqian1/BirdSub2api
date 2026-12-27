@@ -37,12 +37,16 @@ type HubStatus struct {
 	CheckedAt time.Time `json:"checked_at"`
 	// Verified is true only when the on-chain treasury, init code hash and
 	// address derivation all match the pins.
-	Verified           bool     `json:"verified"`
-	Problems           []string `json:"problems"`
-	Treasury           string   `json:"treasury,omitempty"`
-	Owner              string   `json:"owner,omitempty"`
-	Paused             bool     `json:"paused"`
-	OperatorAuthorized bool     `json:"operator_authorized"`
+	Verified bool     `json:"verified"`
+	Problems []string `json:"problems"`
+	Treasury string   `json:"treasury,omitempty"`
+	// Owner and PendingOwner are who controls the hub and who has been
+	// offered control. These two and Paused are as last confirmed by two
+	// providers.
+	Owner              string `json:"owner,omitempty"`
+	PendingOwner       string `json:"pending_owner,omitempty"`
+	Paused             bool   `json:"paused"`
+	OperatorAuthorized bool   `json:"operator_authorized"`
 	// Sweepable is true when the operator may forward every enabled token now.
 	Sweepable bool `json:"sweepable"`
 }
@@ -132,14 +136,7 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 	}
 	st.Verified = len(st.Problems) == 0
 
-	if w, err = s.callWord(ctx, pool, hub, EncodeCall(selOwner)); err == nil {
-		if owner, err := WordAddress(w); err == nil {
-			st.Owner = owner.Hex()
-		}
-	}
-	if w, err = s.callWord(ctx, pool, hub, EncodeCall(selPaused)); err == nil {
-		st.Paused, _ = wordBool(w)
-	}
+	s.checkHubControl(ctx, chain, pool, &st)
 	if st.Paused {
 		st.Problems = append(st.Problems, HubPaused)
 	}
@@ -177,6 +174,58 @@ func (s *Service) checkHub(ctx context.Context, cfg Config, chain Chain, pool *R
 	s.storeHubStatus(ctx, chain, pool, st)
 }
 
+// checkHubControl reads who controls the hub, and raises an alarm when somebody else takes, or is offered,
+// control of the hub. Its owner cannot redirect money, but can stop forwarding
+// and lock us out, and nobody but us should ever change it. The previous
+// answer is kept while two providers cannot be asked, so that a change made in
+// the meantime is still noticed afterwards.
+func (s *Service) checkHubControl(ctx context.Context, chain Chain, pool *RPCPool, st *HubStatus) {
+	var before HubStatus
+	state, err := s.store.ChainState(ctx, chain.Key)
+	if err != nil {
+		slog.Warn("[CryptoDeposit] cannot read the previous hub status", "chain", chain.Key, "error", err)
+	} else if state != nil {
+		before = parseHubStatus(state.HubStatus)
+	}
+	st.Owner, st.PendingOwner, st.Paused = before.Owner, before.PendingOwner, before.Paused
+	read := func(selector [4]byte) (string, bool) {
+		w, err := pool.AgreedWord(ctx, s.pins.Hub, EncodeCall(selector))
+		if err != nil {
+			return "", false
+		}
+		a, err := WordAddress(w)
+		return a.Hex(), err == nil
+	}
+	if w, err := pool.AgreedWord(ctx, s.pins.Hub, EncodeCall(selPaused)); err == nil {
+		st.Paused, _ = wordBool(w)
+	}
+	whatToDo := []string{
+		"如果是你自己操作的：忽略这条。",
+		"如果不是：管理合约的私钥可能泄露了。钱仍然只能进冷钱包，转不到别处，但归集可能被停掉。先到后台关掉「开放 USDT 充值」，再换合约。",
+	}
+	if owner, ok := read(selOwner); ok {
+		st.Owner = owner
+		if before.Owner != "" && owner != before.Owner {
+			s.alert(ctx, true, "hub_owner:"+chain.Key+":"+strings.ToLower(owner)+":"+s.dayKey(),
+				"收款合约的管理员换人了", append([]string{
+					"网络：" + chain.Name,
+					"原来：" + before.Owner,
+					"现在：" + owner,
+				}, whatToDo...)...)
+		}
+	}
+	if pending, ok := read(selPendingOwner); ok {
+		st.PendingOwner = pending
+		if before.PendingOwner != "" && pending != before.PendingOwner && pending != (Address{}).Hex() {
+			s.alert(ctx, true, "hub_pending_owner:"+chain.Key+":"+strings.ToLower(pending)+":"+s.dayKey(),
+				"有人在移交收款合约的管理权", append([]string{
+					"网络：" + chain.Name,
+					"要交给：" + pending,
+				}, whatToDo...)...)
+		}
+	}
+}
+
 func (s *Service) storeHubStatus(ctx context.Context, chain Chain, pool *RPCPool, st HubStatus) {
 	balance := decimal.NullDecimal{}
 	if s.pins.Operator != nil {
@@ -202,13 +251,21 @@ func (s *Service) storeHubStatus(ctx context.Context, chain Chain, pool *RPCPool
 			"影响：不再发放新的充值地址，也不会签名归集。已到账的充值不受影响。",
 			"处理：核对环境变量 "+EnvHub+" / "+EnvTreasury+" / "+EnvInitCodeHash+" 是否与部署的合约一致。")
 	}
-	if st.Verified && s.pins.Operator != nil && !st.Sweepable {
+	switch {
+	case st.Verified && st.Paused:
+		s.alert(ctx, true, "hub_paused:"+chain.Key+":"+s.dayKey(),
+			"收款合约被暂停了，自动归集已停",
+			"网络："+chain.Name,
+			"影响：充值照常入账，但钱留在用户充值地址里，不会自动转进冷钱包。",
+			"说明：只有合约管理员能暂停。如果不是你操作的，管理合约的私钥可能泄露了：先到后台关掉「开放 USDT 充值」，再换合约。",
+			"恢复：用合约管理员钱包执行 unpause。")
+	case st.Verified && s.pins.Operator != nil && !st.Sweepable:
 		s.alert(ctx, false, "sweep_paused:"+chain.Key+":"+s.dayKey(),
 			"自动归集暂停：合约上还没给归集钱包授权",
 			"网络："+chain.Name,
 			"问题："+strings.Join(st.Problems, "、"),
 			"影响：充值照常入账，但钱留在用户充值地址里，不会自动转进冷钱包。",
-			"处理：用合约 owner 钱包执行 setOperator（归集钱包）和 setTokenAllowed（代币）；如果是 paused 则执行 unpause。")
+			"处理：用合约 owner 钱包执行 setOperator（归集钱包）和 setTokenAllowed（代币）。")
 	}
 	if balance.Valid && s.pins.Operator != nil && balance.Decimal.LessThan(s.configSnapshot().LowGas()) {
 		s.alert(ctx, false, "low_gas:"+chain.Key+":"+s.dayKey(),

@@ -1055,6 +1055,49 @@ func (p *RPCPool) CodeSize(ctx context.Context, addr Address) (int, error) {
 	return len(b), err
 }
 
+// AgreedWord reads one word from a contract and returns it once two different
+// providers have given the same answer. It is for answers that lead to an
+// alarm: one lagging or lying node must neither raise one nor hide the reason.
+func (p *RPCPool) AgreedWord(ctx context.Context, to Address, data []byte) (Hash, error) {
+	msg := callMsg{To: to.Lower(), Data: HexBytes(data)}
+	saidBy := map[Hash]map[string]bool{}
+	var last error
+	for _, ep := range p.Endpoints() {
+		if ctx.Err() != nil {
+			return Hash{}, ctx.Err()
+		}
+		var out string
+		err := p.verifyChain(ctx, ep)
+		if err == nil {
+			err = p.CallOn(ctx, ep, "eth_call", []any{msg, "latest"}, &out)
+		}
+		var w Hash
+		if err == nil {
+			var raw []byte
+			if raw, err = ParseHexBytes(out); err == nil {
+				w, err = wordAt(raw, 0)
+			}
+		}
+		if err != nil {
+			p.noteFailure(ctx, ep, err)
+			last = err
+			continue
+		}
+		p.markOK(ep)
+		if saidBy[w] == nil {
+			saidBy[w] = map[string]bool{}
+		}
+		saidBy[w][operatorFor(ep, p.allowPrivate)] = true
+		if len(saidBy[w]) >= 2 {
+			return w, nil
+		}
+	}
+	if last == nil {
+		last = errors.New("no two providers agree")
+	}
+	return Hash{}, last
+}
+
 // TokenBalanceAt returns balanceOf(holder) as of one specific block. An
 // endpoint that has not reached that block (or has already dropped its
 // state) cannot answer and is skipped, so the result is never a stale view

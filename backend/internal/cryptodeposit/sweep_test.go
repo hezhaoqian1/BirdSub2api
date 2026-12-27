@@ -2,6 +2,7 @@ package cryptodeposit
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 )
@@ -181,7 +182,7 @@ func TestSweepGuards(t *testing.T) {
 		},
 		"hub paused": {
 			opts:      []harnessOption{withChain(func(c *fakeChain) { c.paused = true })},
-			wantAlert: "sweep_paused:",
+			wantAlert: "hub_paused:",
 		},
 		"automatic forwarding switched off": {
 			opts: []harnessOption{withConfig(func(c *Config) { c.Sweep.Auto = false })},
@@ -628,4 +629,66 @@ func TestLateMinedSweepRaisesNoAlert(t *testing.T) {
 	if h.store.allSweeps()[0].Status != SweepConfirmed {
 		t.Fatalf("status %q", h.store.allSweeps()[0].Status)
 	}
+}
+
+// Whoever owns the hub can stop forwarding and lock us out. A change of owner
+// must be noticed, however it comes about, and a single node must not be able
+// to cause a false alarm.
+func TestChangeOfHubOwnerIsReported(t *testing.T) {
+	thief := mustAddr(t, "0x000000000000000000000000000000000000bad0")
+	if selPendingOwner != [4]byte{0xe3, 0x0c, 0x39, 0x78} { // cast sig "pendingOwner()"
+		t.Fatalf("selector %x", selPendingOwner)
+	}
+	set := func(h *harness, f func(c *fakeChain)) {
+		h.chain.mu.Lock()
+		f(h.chain)
+		h.chain.mu.Unlock()
+	}
+	t.Run("taken over", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		if h.alerts.find("hub_owner:") != nil || h.alerts.find("hub_pending_owner:") != nil {
+			t.Fatalf("nothing has changed: %+v", h.alerts.alerts)
+		}
+		set(h, func(c *fakeChain) { c.pendingOwner = thief })
+		h.run(6 * time.Minute)
+		if a := h.alerts.find("hub_pending_owner:"); a == nil || !a.Critical || !strings.Contains(strings.Join(a.Lines, " "), thief.Hex()) {
+			t.Fatalf("the offer went unnoticed: %+v", a)
+		}
+		old := h.chain.owner
+		set(h, func(c *fakeChain) { c.owner, c.pendingOwner = thief, Address{} })
+		h.run(6 * time.Minute)
+		a := h.alerts.find("hub_owner:")
+		if a == nil || !a.Critical {
+			t.Fatalf("the takeover went unnoticed: %+v", a)
+		}
+		if text := strings.Join(a.Lines, " "); !strings.Contains(text, thief.Hex()) || !strings.Contains(text, old.Hex()) {
+			t.Fatalf("the alert must name both owners: %q", text)
+		}
+	})
+	t.Run("while only one node answers", func(t *testing.T) {
+		h := newHarness(t)
+		h.run(6 * time.Minute)
+		h.b.set(func(n *fakeNode) { n.down = true })
+		set(h, func(c *fakeChain) { c.owner = thief })
+		h.run(11 * time.Minute)
+		if h.alerts.find("hub_owner:") != nil {
+			t.Fatal("one node is not enough for this alarm")
+		}
+		h.b.set(func(n *fakeNode) { n.down = false })
+		h.run(11 * time.Minute)
+		if h.alerts.find("hub_owner:") == nil {
+			t.Fatal("the change was forgotten while the second node was away")
+		}
+	})
+	t.Run("one node lies", func(t *testing.T) {
+		h := newHarness(t)
+		h.addNode()
+		h.run(6 * time.Minute)
+		h.a.set(func(n *fakeNode) { n.ownerSays = thief })
+		h.run(11 * time.Minute)
+		if a := h.alerts.find("hub_owner:"); a != nil {
+			t.Fatalf("false alarm: %+v", a)
+		}
+	})
 }
