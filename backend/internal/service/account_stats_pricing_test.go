@@ -1004,6 +1004,7 @@ func TestResolveAccountStatsCost_FallbackHonorsAnthropicFast(t *testing.T) {
 }
 
 func TestResolveAccountStatsCost_Gemini36FlashTierUsesFallbackPricing(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	channel := &Channel{
 		ID:                         1,
 		Status:                     StatusActive,

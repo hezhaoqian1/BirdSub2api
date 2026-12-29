@@ -38,6 +38,7 @@ func DefaultModels() []Model {
 		{Name: "models/gemini-4-argon", SupportedGenerationMethods: methods},
 		{Name: "models/gemini-4-carbon", SupportedGenerationMethods: methods},
 		{Name: "models/gemini-4-neon", SupportedGenerationMethods: methods},
+		{Name: "models/gemini-helium", SupportedGenerationMethods: methods},
 		{Name: "models/gemini-4-hydrogen", SupportedGenerationMethods: methods},
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -42,9 +43,11 @@ func TestGeminiLatestModelsPricing(t *testing.T) {
 			t.Run(tc.model+"/"+source.name, func(t *testing.T) {
 				billing := NewBillingService(&config.Config{}, source.pricing)
 				for _, prefix := range []string{"", "models/", "publishers/google/models/"} {
-					cost, err := billing.CalculateCost(prefix+tc.model, UsageTokens{
-						InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000,
-					}, 0.5)
+					// 固定计费时点：3.6/3.7/3.8 Flash 的优惠价 2027-01-01 起翻倍。
+					cost, err := billing.CalculateCostUnified(CostInput{
+						Model: prefix + tc.model, RateMultiplier: 0.5, PricingAt: time.Date(2026, time.December, 29, 0, 0, 0, 0, time.UTC),
+						Tokens: UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000},
+					})
 					require.NoError(t, err)
 					require.InDelta(t, tc.input, cost.InputCost, 1e-12)
 					require.InDelta(t, tc.output, cost.OutputCost, 1e-12)

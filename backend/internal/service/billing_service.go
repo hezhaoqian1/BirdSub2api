@@ -1545,12 +1545,16 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 // 优先级：价格表（override_file 等）按确定性识别配置的值 > 内置型号价 > 内置 Pro/Flash 系列兜底价；
 // 均未命中返回 0。
 func (s *BillingService) CacheStoragePricePerTokenHour(model string) float64 {
+	return s.cacheStoragePricePerTokenHourAt(model, timezone.Now())
+}
+
+func (s *BillingService) cacheStoragePricePerTokenHourAt(model string, at time.Time) float64 {
 	if s != nil && s.pricingService != nil {
 		if pricing := s.pricingService.GetIdentifiedModelPricing(model); pricing != nil && pricing.CacheStorageCostPerTokenPerHour > 0 {
 			return pricing.CacheStorageCostPerTokenPerHour
 		}
 	}
-	return builtinGeminiCacheStoragePrice(model)
+	return geminiCacheStoragePriceAt(model, at)
 }
 
 // getModelPricingAt 保留带计费时点的内部调用接口。DeepSeek 默认低谷价
@@ -2209,6 +2213,10 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 			}
 			return &cloned
 		}
+	}
+	// Gemini 3.6/3.7/3.8 Flash 的优惠价 2026-12-31 到期，按计费时点切换（见 gemini_flash_promo_pricing.go）。
+	if forceDefaultRates && isGeminiFlashPromoModel(model) {
+		return applyGeminiFlashSchedule(pricing, pricingAt)
 	}
 	// Claude Haiku 5.5：远端价格表可能只有基础档价格而缺少 >100K 长上下文档，
 	// 默认价卡下补齐官方 5x 档位，避免长 prompt 按低档少收。

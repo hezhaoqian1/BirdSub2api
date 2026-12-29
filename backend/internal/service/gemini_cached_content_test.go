@@ -351,6 +351,7 @@ func TestGeminiCachedContentPublicID(t *testing.T) {
 }
 
 func TestGeminiCachedContentStoragePricingAndSurcharge(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	pricing := &PricingService{}
 	data, err := pricing.parsePricingData([]byte(`{"gemini-3.8-flash":{"litellm_provider":"gemini","input_cost_per_token":0.00000075,
 		"output_cost_per_token":0.00000375,"cache_read_input_token_cost":0.000000075,"cache_storage_cost_per_token_per_hour":0.0000005}}`))
@@ -389,6 +390,7 @@ func TestGeminiCachedContentStoragePricingAndSurcharge(t *testing.T) {
 
 // Scenario: 上游端点价格倍数只放大 token 费用，显式缓存存储费按原价叠加。
 func TestUpstreamPriceMultiplierScalesTokenCostOnly(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	pricing := &PricingService{}
 	data, err := pricing.parsePricingData([]byte(`{"gemini-3.7-flash":{"litellm_provider":"gemini","input_cost_per_token":0.00000075,
 		"output_cost_per_token":0.00000375,"cache_read_input_token_cost":0.000000075,"cache_storage_cost_per_token_per_hour":0.000001}}`))
@@ -438,6 +440,7 @@ func TestUpstreamPriceMultiplierScalesTokenCostOnly(t *testing.T) {
 
 // 管理员配置的分组价/渠道价是最终价，多区域端点倍数只作用于默认模型价。
 func TestUpstreamPriceMultiplierSkipsConfiguredPricing(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	pricing := &PricingService{}
 	data, err := pricing.parsePricingData([]byte(`{"gemini-3.7-flash":{"litellm_provider":"gemini","input_cost_per_token":0.00000075,
 		"output_cost_per_token":0.00000375,"cache_read_input_token_cost":0.000000075}}`))

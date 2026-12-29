@@ -668,6 +668,7 @@ func TestPricingService_GeminiFlashTierSpecificPricingTakesPrecedence(t *testing
 }
 
 func TestBillingService_Gemini36FlashThinkingTierFallbacksAreBillable(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	svc := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
 
@@ -713,6 +714,7 @@ func TestPricingService_Gemini37FlashThinkingTiersUseBasePricing(t *testing.T) {
 }
 
 func TestBillingService_Gemini37FlashThinkingTierFallbacksAreBillable(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	svc := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
 
@@ -758,6 +760,7 @@ func TestPricingService_Gemini38FlashThinkingTiersUseBasePricing(t *testing.T) {
 }
 
 func TestBillingService_Gemini38FlashThinkingTierFallbacksAreBillable(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	svc := NewBillingService(&config.Config{}, nil)
 	tokens := UsageTokens{InputTokens: 1_000_000, OutputTokens: 1_000_000, CacheReadTokens: 1_000_000}
 
@@ -780,6 +783,7 @@ func TestBillingService_Gemini38FlashThinkingTierFallbacksAreBillable(t *testing
 }
 
 func TestDefaultPricingIncludesGemini36FlashRates(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	data, err := os.ReadFile(filepath.Join("..", "..", "resources", "model-pricing", "model_prices_and_context_window.json"))
 	require.NoError(t, err)
 
