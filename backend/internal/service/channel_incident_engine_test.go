@@ -330,3 +330,24 @@ func TestIncidentAdviceStaysConsistent(t *testing.T) {
 	require.Contains(t, run(false), "先去掉 gpt-6.3-astra")
 	require.Contains(t, run(true), "把 #41 从 p1 调到 p3")
 }
+
+// 上游卡住但几乎不报错：要当成「变慢」推送，并建议调走。
+func TestIncidentPushesStalledChannel(t *testing.T) {
+	const model = "deepseek-v4.1-flash"
+	f := newIncidentFixture()
+	f.data.baseline[channelKey{35, "DeepSeek"}] = ttftHistogram{N: 1000, Blind: 1000, Stalled: 6}
+	f.blind(35, 38, model, 0, 11, 12, 11)
+	f.blind(35, 38, model, 12, 35, 12, 0)
+	f.ok(61, 38, model, 0, 35, 10, 2.5)
+	e := testIncidentEngine(f,
+		testIncidentChannel(35, "渠道甲", "vendor-a", 1, []string{model}, 38),
+		testIncidentChannel(61, "渠道乙", "vendor-b", 2, []string{model}, 38))
+	drafts := e.run()
+	require.Len(t, drafts, 1)
+	require.Equal(t, "#35 渠道甲 变慢（DeepSeek）", drafts[0].Title)
+	text := draftText(drafts[0])
+	require.Contains(t, drafts[0].Lines[0], "现象：近 5 分钟 60 次非流式或一直没出字的请求，有 55 次多等了 30 秒以上")
+	require.NotContains(t, text, "首字 0.0 秒", "没有首字样本时不写首字")
+	require.Contains(t, drafts[0].Lines[1], "把 #35 从 p1 调到 p3")
+	require.Contains(t, text, "接手：#61 渠道乙")
+}

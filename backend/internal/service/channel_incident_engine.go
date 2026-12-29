@@ -1157,7 +1157,7 @@ func (e *incidentEngine) emitIncident(inc *channelIncident, st channelState, gro
 		what = "还没好，已经 " + formatAlertDuration(e.now.Sub(inc.OpenedAt))
 	}
 
-	slow := fmt.Sprintf("首字 %.1f 秒（平时 %.1f 秒），%.0f%% 的请求超过 15 秒", v.P50, v.BaseP50, v.SlowShare*100)
+	slow := v.slowText()
 	var lines []string
 	switch {
 	case inc.Cause == incidentCauseFull:
@@ -1168,12 +1168,16 @@ func (e *incidentEngine) emitIncident(inc *channelIncident, st channelState, gro
 		if v.Many {
 			line += fmt.Sprintf("；近 30 分钟共 %d 次，占 %.0f%%", v.ManyVisible, v.ManyShare*100)
 		}
-		if v.Slow {
+		if v.Late || v.Stalls > v.Failures { // 卡住的全是超时失败时，前面已经说过了
 			line += "；" + slow
 		}
 		lines = append(lines, line)
 	default:
-		lines = append(lines, "现象："+slow)
+		line := "现象：" + slow
+		if v.Visible > 0 {
+			line += fmt.Sprintf("；客户看到报错 %d 次", v.Visible)
+		}
+		lines = append(lines, line)
 	}
 	// 怎么调紧跟在现象后面，细节放最后：手机上只看前几行也够。
 	lines = append(lines, advice...)
@@ -1206,6 +1210,22 @@ func (e *incidentEngine) emitIncident(inc *channelIncident, st channelState, gro
 		sev = SecurityAlertCritical
 	}
 	e.emit(sev, fmt.Sprintf("%s %s（%s）", ch.label(), what, inc.Key.Family), lines)
+}
+
+// slowText 慢在哪里：首字慢、非流式请求卡住，或两样都有。
+func (v channelVerdict) slowText() string {
+	var parts []string
+	if v.Late || !v.Stall {
+		parts = append(parts, fmt.Sprintf("首字 %.1f 秒（平时 %.1f 秒），%.0f%% 的请求超过 15 秒", v.P50, v.BaseP50, v.SlowShare*100))
+	}
+	if v.Stall {
+		text := fmt.Sprintf("近 5 分钟 %d 次非流式或一直没出字的请求，有 %d 次多等了 %d 秒以上", v.Blind, v.Stalls, incidentStallSeconds)
+		if v.BaseStallShare >= 0 {
+			text += fmt.Sprintf("（平时占 %.0f%%）", v.BaseStallShare*100)
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, "；")
 }
 
 func (e *incidentEngine) groupText(groups []int64) string {

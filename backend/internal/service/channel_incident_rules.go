@@ -40,6 +40,11 @@ const (
 	incidentMinBaseStreams = 60
 	incidentBusyStreams    = 30
 	incidentSlowSeconds    = 15.0
+	// 非流式请求没有首字时间，看它「多等了多久」：总耗时减去写出这些字该花的时间（按每秒 40 个
+	// token 这个偏慢的速度算），所以回答长不会被当成卡住。
+	incidentStallSeconds       = 30
+	incidentStallTokenMillis   = 25
+	incidentStallShareNoRecord = 0.5 // 这个渠道平时没有非流式请求、不知道正常什么样时，要一半以上才算
 	// 流量特别大的渠道失败率不高、客户看到的报错却很多，比如半小时上千次、只占 3%，而且一阵一阵的。
 	incidentManyVisible      = 200
 	incidentManyShare        = 0.01
@@ -60,10 +65,15 @@ const ttftSlowBucket = 8 // ttftBounds 里 15 秒的位置
 type ttftHistogram struct {
 	N    int
 	Over [len(ttftBounds)]int
+	// Blind 没有首字时间的请求：非流式的，和一直没出字、等到超时的。Stalled 是其中多等了
+	// incidentStallSeconds 秒以上的。上游卡住时首字分布里什么都看不到，只能靠这两个数。
+	Blind, Stalled int
 }
 
 func (h *ttftHistogram) add(o ttftHistogram) {
 	h.N += o.N
+	h.Blind += o.Blind
+	h.Stalled += o.Stalled
 	for i := range h.Over {
 		h.Over[i] += o.Over[i]
 	}
@@ -95,6 +105,25 @@ func (h ttftHistogram) slowShare() float64 {
 		return 0
 	}
 	return float64(h.Over[ttftSlowBucket]) / float64(h.N)
+}
+
+func (h ttftHistogram) stallShare() float64 {
+	if h.Blind == 0 {
+		return 0
+	}
+	return float64(h.Stalled) / float64(h.Blind)
+}
+
+// stalled 没有首字时间的请求是不是大面积卡住了：和这个渠道自己平时比。
+func (h ttftHistogram) stalled(base ttftHistogram) bool {
+	if h.Blind < incidentMinStreams {
+		return false
+	}
+	limit := incidentStallShareNoRecord
+	if base.Blind >= incidentMinBaseStreams {
+		limit = math.Max(0.25, base.stallShare()+0.2)
+	}
+	return h.stallShare() >= limit
 }
 
 // ---- 失败分类 ----
@@ -315,6 +344,11 @@ func (d *channelHealthData) addFailure(f channelFailureSample) {
 	}
 	slot.failures += f.Count
 	slot.visible += f.Visible
+	if cause == incidentCauseTimeout {
+		// 等到超时的也是「慢」：不算进来的话，卡得越死，慢的样本反而越少。
+		slot.ttft.Blind += f.Count
+		slot.ttft.Stalled += f.Count
+	}
 	addCount(&slot.badModel, f.Model, f.Count)
 	addCount(&slot.causes, cause, f.Count)
 	addCount(&slot.messages, strings.TrimSpace(f.Message), f.Count)
@@ -390,6 +424,8 @@ func topKeys[K interface{ ~string | ~int64 }](m map[K]int) []K {
 type channelVerdict struct {
 	Requests, Streams, Failures, Visible int
 	P50, BaseP50, SlowShare              float64
+	Blind, Stalls                        int     // 没有首字时间的请求数，和其中卡住的
+	BaseStallShare                       float64 // 平时卡住的比例，-1 表示不知道
 	ManyVisible                          int
 	ManyShare                            float64
 	Cause                                incidentCause
@@ -398,8 +434,10 @@ type channelVerdict struct {
 
 	Fail   bool
 	Many   bool // 失败率不高，但客户看到的报错很多；这时 ManyVisible / ManyShare 是近 30 分钟的数
-	Slow   bool
-	Severe bool // 一半以上请求首字超过 15 秒
+	Slow   bool // 首字慢，或者 Stalled
+	Late   bool // 首字比平时慢很多
+	Stall  bool // 非流式请求大面积卡住
+	Severe bool // 一半以上请求首字超过 15 秒，或一半以上非流式请求卡住
 	Mild   bool // 比平时明显慢，但不一定到告警线；只用来判断是不是大家一起慢
 	BusyOK bool // 流量不小而且正常，可以证明我们自己的出口没问题
 }
@@ -413,7 +451,8 @@ func (v channelVerdict) full() bool {
 
 func (d *channelHealthData) verdict(key channelKey, back int) channelVerdict {
 	w := d.tally(key, back, incidentWindowMinutes)
-	v := channelVerdict{Requests: w.requests, Streams: w.ttft.N, Failures: w.failures, Visible: w.visible}
+	v := channelVerdict{Requests: w.requests, Streams: w.ttft.N, Failures: w.failures, Visible: w.visible,
+		Blind: w.ttft.Blind, Stalls: w.ttft.Stalled}
 	if w.ttft.N > 0 {
 		v.P50, v.SlowShare = w.ttft.quantile(0.5), w.ttft.slowShare()
 	}
@@ -422,10 +461,19 @@ func (d *channelHealthData) verdict(key channelKey, back int) channelVerdict {
 		v.BaseP50 = base.quantile(0.5)
 		v.Mild = v.P50 >= 1.7*v.BaseP50 && v.P50-v.BaseP50 >= 1.2
 		v.BusyOK = !v.Mild && w.ttft.N >= incidentBusyStreams
-		v.Slow = (v.P50 >= math.Max(6, 2.2*v.BaseP50) && v.SlowShare >= 0.1) ||
+		v.Late = (v.P50 >= math.Max(6, 2.2*v.BaseP50) && v.SlowShare >= 0.1) ||
 			v.SlowShare >= math.Max(0.25, base.slowShare()+0.2)
-		v.Severe = v.Slow && v.SlowShare >= 0.5
+		v.Severe = v.Late && v.SlowShare >= 0.5
 	}
+	if v.Stall = w.ttft.stalled(base); v.Stall {
+		v.BaseStallShare = -1
+		if base.Blind >= incidentMinBaseStreams {
+			v.BaseStallShare = base.stallShare()
+		}
+		v.Mild, v.BusyOK = true, false
+		v.Severe = v.Severe || w.ttft.stallShare() >= 0.5
+	}
+	v.Slow = v.Late || v.Stall
 	if w.failures >= incidentMinFailures {
 		w = d.sum(key, back, incidentWindowMinutes)
 		v.Fail = float64(w.failures) >= incidentFailShare*float64(w.failures+w.requests)

@@ -113,22 +113,26 @@ func (s *SecurityAlertService) loadIncidentEngine(ctx context.Context) (*inciden
 	}, nil
 }
 
-// ttftBucketColumns 首字超过每个分桶上界的请求数，列的顺序和 ttftBounds 一致。
+// ttftBucketColumns 首字超过每个分桶上界的请求数（列的顺序和 ttftBounds 一致），再加没有首字时间的请求数和其中卡住的。
 func ttftBucketColumns() string {
 	cols := make([]string, len(ttftBounds))
 	for i, bound := range ttftBounds {
 		cols[i] = fmt.Sprintf("COUNT(*) FILTER (WHERE first_token_ms > %d)", int(bound*1000))
 	}
+	// 图片、视频本来就要等很久，不算。
+	const blind = "first_token_ms IS NULL AND COALESCE(image_count, 0) = 0 AND COALESCE(video_count, 0) = 0"
+	cols = append(cols, "COUNT(*) FILTER (WHERE "+blind+")", fmt.Sprintf(
+		"COUNT(*) FILTER (WHERE %s AND duration_ms - COALESCE(output_tokens, 0)::bigint * %d > %d)", blind, incidentStallTokenMillis, incidentStallSeconds*1000))
 	return strings.Join(cols, ", ")
 }
 
 func ttftScanTargets(h *ttftHistogram) []any {
-	out := make([]any, 0, len(h.Over)+1)
+	out := make([]any, 0, len(h.Over)+3)
 	out = append(out, &h.N)
 	for i := range h.Over {
 		out = append(out, &h.Over[i])
 	}
-	return out
+	return append(out, &h.Blind, &h.Stalled)
 }
 
 const usageModelExpr = `COALESCE(NULLIF(BTRIM(requested_model), ''), model, '')`
