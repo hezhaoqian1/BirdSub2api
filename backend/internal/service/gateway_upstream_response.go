@@ -969,7 +969,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			}
 		}
 
-		if eventName == "error" {
+		if eventName == "error" || (eventName == "" && strings.HasPrefix(strings.TrimSpace(dataLine), "{") && strings.EqualFold(strings.TrimSpace(gjson.Get(dataLine, "type").String()), "error")) {
 			return nil, dataLine, nil, &sseStreamErrorEventError{RawData: dataLine}
 		}
 
@@ -1330,7 +1330,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 				if data != "" {
 					// 先让守卫看到本事件：首段正文会提交守卫，随后写出时回放缓冲。
 					guard.ObserveSSEData(data)
-					if firstTokenMs == nil && data != "[DONE]" {
+					if firstTokenMs == nil && data != "[DONE]" && !anthropicStreamDataIsPing(data) {
 						ms := int(time.Since(startTime).Milliseconds())
 						firstTokenMs = &ms
 					}

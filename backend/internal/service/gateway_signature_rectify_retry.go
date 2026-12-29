@@ -76,6 +76,15 @@ func (s *GatewayService) signatureRectifyRetryBody(
 		return nil, false
 	}
 
+	s.recordSignatureRectifyRetry(c, account, resp, respBody, upstreamURL, passthrough)
+	logger.LegacyPrintf("service.gateway",
+		"[warn] Account %d: thinking blocks have invalid signature, retrying with filtered blocks (passthrough=%v elapsed=%v)",
+		account.ID, passthrough, elapsed.Round(time.Millisecond))
+	return filtered, true
+}
+
+// recordSignatureRectifyRetry 把被整流掉的签名 400 记进运维错误日志，方便统计整流触发次数。
+func (s *GatewayService) recordSignatureRectifyRetry(c *gin.Context, account *Account, resp *http.Response, respBody []byte, upstreamURL string, passthrough bool) {
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID:            opsUpstreamProxyID(account),
 		ProxyName:          opsUpstreamProxyName(account),
@@ -95,8 +104,4 @@ func (s *GatewayService) signatureRectifyRetryBody(
 			return ""
 		}(),
 	})
-	logger.LegacyPrintf("service.gateway",
-		"[warn] Account %d: thinking blocks have invalid signature, retrying with filtered blocks (passthrough=%v elapsed=%v)",
-		account.ID, passthrough, elapsed.Round(time.Millisecond))
-	return filtered, true
 }
