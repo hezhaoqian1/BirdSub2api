@@ -194,3 +194,57 @@ func TestUnknownModelNamesAreNotChannelFailures(t *testing.T) {
 	f.fail(10, 38, "gpt-5.6-terra", 0, 5, 5, 5, 404, msg)
 	require.True(t, f.data.verdict(channelKey{10, "GPT"}, 0).Fail)
 }
+
+// blind 填没有首字时间的（非流式）请求，其中 stalled 次多等了很久。
+func (f *incidentFixture) blind(id, group int64, model string, from, to, perMinute, stalled int) {
+	for back := from; back <= to; back++ {
+		f.data.addUsage(channelUsageSample{Minute: f.now.Add(-time.Duration(back+1) * time.Minute), AccountID: id, GroupID: group,
+			Model: model, Requests: perMinute, TTFT: ttftHistogram{Blind: perMinute, Stalled: stalled}})
+	}
+}
+
+// 线上遇到过：上游卡住，非流式请求拖 100 秒后仍返回 200，流式的等到超时。失败只占不到两成，
+// 首字样本几乎没有，原来的两条判断线都看不出来。
+func TestVerdictSeesStalledRequestsWithoutFirstToken(t *testing.T) {
+	const model = "deepseek-v4.1-flash"
+	key := channelKey{35, "DeepSeek"}
+	f := newIncidentFixture()
+	f.data.baseline[key] = ttftHistogram{N: 1000, Blind: 1000, Stalled: 6}
+	f.blind(35, 42, model, 0, 9, 12, 11)
+	f.fail(35, 42, model, 0, 9, 2, 1, 504, "Chat Completions upstream produced no semantic output before the deadline")
+	f.blind(35, 42, model, 10, 35, 12, 0)
+	v := f.data.verdict(key, 0)
+	require.False(t, v.Fail)
+	require.True(t, v.Slow)
+	require.True(t, v.Severe)
+	require.False(t, v.BusyOK)
+	require.Equal(t, 70, v.Blind, "等到超时的也算")
+	require.Equal(t, 65, v.Stalls)
+	require.True(t, f.data.state(key).confirmed(false))
+	require.Equal(t, "近 5 分钟 70 次非流式或一直没出字的请求，有 65 次多等了 30 秒以上（平时占 1%）", v.slowText())
+	require.False(t, f.data.verdict(key, 12).Slow, "出事之前是正常的")
+}
+
+func TestVerdictStallIsRelativeToItself(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	for _, tc := range []struct {
+		name    string
+		base    ttftHistogram
+		stalled int
+		slow    bool
+	}{
+		{"平时就有四成要等很久", ttftHistogram{Blind: 1000, Stalled: 400}, 5, false},
+		{"平时没有，现在三成", ttftHistogram{Blind: 1000}, 3, true},
+		{"平时没有，现在两成", ttftHistogram{Blind: 1000}, 2, false},
+		{"没有平时的数据，三成不下结论", ttftHistogram{}, 3, false},
+		{"没有平时的数据，六成", ttftHistogram{}, 6, true},
+	} {
+		f := newIncidentFixture()
+		f.data.baseline[channelKey{1, "GPT"}] = tc.base
+		f.blind(1, 38, model, 0, 9, 10, tc.stalled)
+		require.Equal(t, tc.slow, f.data.verdict(channelKey{1, "GPT"}, 0).Slow, tc.name)
+	}
+	f := newIncidentFixture()
+	f.blind(1, 38, model, 0, 9, 1, 1)
+	require.False(t, f.data.verdict(channelKey{1, "GPT"}, 0).Slow, "5 分钟不到 10 次，样本太少")
+}

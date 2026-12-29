@@ -130,11 +130,14 @@ const (
 	channelMonitorSustainedFor    = 5 * time.Minute
 	channelMonitorTrafficWindow   = 10 * time.Minute
 	channelMonitorTrafficRequests = 5
+	// channelMonitorIncidentLead 诊断比探测早这么久以内推的，算同一件事。
+	channelMonitorIncidentLead = 30 * time.Minute
 )
 
-// leaveToRealTraffic 打开「渠道故障诊断」后，探测只负责真实请求看不到的地方：监控的分组最近有
-// 真实流量时不推（由诊断按真实请求判断、推送），没有流量或监控外部地址时，连续异常满 5 分钟才推。
-// 查询失败时照常推送，宁可多推也不漏。
+// leaveToRealTraffic 打开「渠道故障诊断」后，探测先让真实请求来判断：监控的分组最近有真实流量时，
+// 只是变慢、断断续续出错都不推；没有流量或监控外部地址时，连续异常满 5 分钟才推。
+// 但诊断可能看不出来（比如上游只是卡住不返回），所以探测连续失败满 5 分钟、诊断又没有推过这个
+// 分组的问题时，有流量也要推。查询失败时照常推送，宁可多推也不漏。
 func (n *channelMonitorWeComNotifier) leaveToRealTraffic(ctx context.Context, monitorID int64, model string, checkedAt time.Time) bool {
 	if n.monitors == nil || !n.alerts.channelIncidentEnabled(ctx) {
 		return false
@@ -144,12 +147,14 @@ func (n *channelMonitorWeComNotifier) leaveToRealTraffic(ctx context.Context, mo
 		return false
 	}
 	// 两个实例轮流检测，各自只看到一部分结果，所以「连续异常多久」以库里的检测历史为准。
-	var since sql.NullTime
+	// failing 从什么时候起每次都失败，中间一次「慢但成功」都没有。
+	var since, failing sql.NullTime
 	if err := n.alerts.db.QueryRowContext(ctx, `WITH h AS (
   SELECT status, checked_at FROM channel_monitor_histories WHERE monitor_id = $1 AND model = $2 AND checked_at > $3)
- SELECT MIN(checked_at) FROM h
- WHERE checked_at > COALESCE((SELECT MAX(checked_at) FROM h WHERE status = 'operational'), '-infinity'::timestamptz)`,
-		monitorID, model, checkedAt.Add(-time.Hour)).Scan(&since); err != nil {
+ SELECT MIN(checked_at) FILTER (WHERE checked_at > COALESCE((SELECT MAX(checked_at) FROM h WHERE status = 'operational'), '-infinity'::timestamptz)),
+  MIN(checked_at) FILTER (WHERE checked_at > COALESCE((SELECT MAX(checked_at) FROM h WHERE status IN ('operational', 'degraded')), '-infinity'::timestamptz))
+ FROM h`,
+		monitorID, model, checkedAt.Add(-time.Hour)).Scan(&since, &failing); err != nil {
 		slog.Warn("[SecurityAlert] channel monitor history query failed", "monitor_id", monitorID, "error", err)
 		return false
 	}
@@ -168,7 +173,29 @@ func (n *channelMonitorWeComNotifier) leaveToRealTraffic(ctx context.Context, mo
 		slog.Warn("[SecurityAlert] channel monitor traffic query failed", "monitor_id", monitorID, "error", err)
 		return false
 	}
-	return requests >= channelMonitorTrafficRequests
+	if requests < channelMonitorTrafficRequests {
+		return false
+	}
+	if !failing.Valid || checkedAt.Sub(failing.Time) < channelMonitorSustainedFor {
+		return true
+	}
+	return n.incidentAlreadyPushed(ctx, key.groupID, model, failing.Time, checkedAt)
+}
+
+// incidentAlreadyPushed 这次探测失败是不是已经由诊断说过了：同一个分组、同一类模型的渠道（或我们自己的
+// 出口）现在还在出问题，而且差不多就是这段时间推的。几小时前推的旧故障不能算，那多半是另一回事。
+func (n *channelMonitorWeComNotifier) incidentAlreadyPushed(ctx context.Context, groupID int64, model string, failingSince, checkedAt time.Time) bool {
+	var pushed bool
+	if err := n.alerts.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM channel_incidents i
+ WHERE NOT i.archived AND i.closed_at IS NULL AND i.last_bad_at >= $1 AND (i.state->>'last_push_at')::timestamptz >= $2
+   AND (i.account_id = $3 OR (i.family = $4 AND EXISTS (
+     SELECT 1 FROM account_groups ag WHERE ag.account_id = i.account_id AND ag.group_id = $5))))`,
+		checkedAt.Add(-channelMonitorSustainedFor), failingSince.Add(-channelMonitorIncidentLead),
+		egressIncidentKey.AccountID, incidentModelFamily(model), groupID).Scan(&pushed); err != nil {
+		slog.Warn("[SecurityAlert] channel monitor incident query failed", "group_id", groupID, "error", err)
+		return false
+	}
+	return pushed
 }
 
 // channelIncidentEnabled 渠道故障诊断是否在工作（关掉时监控恢复原来的推送方式）。
