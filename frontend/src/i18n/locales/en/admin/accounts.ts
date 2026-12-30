@@ -677,7 +677,7 @@ export default {
           'Use the account model whitelist and mapping source names to select this account. Mapping targets do not rename passthrough requests. An empty list allows all models. Disabled by default.',
         cacheableInstructions: 'Make long instructions cacheable (GPT-6.2 and later)',
         cacheableInstructionsDesc:
-          'From GPT-6.2 on, OpenAI never caches instructions and bills them as uncached input every time. When enabled, the gateway moves long instructions into a developer message at the start of input so they can be cached. Clients see the same response. Affects /v1/responses only. Off by default.',
+          'From GPT-6.2 on, OpenAI never caches instructions and bills them as uncached input every time. When enabled, the gateway moves long instructions into a developer message at the start of input so they can be cached, and fills in a stable prompt_cache_key when the client sends none. Clients see the same response. Affects /v1/responses only. Off by default.',
         flattenNamespaces: 'Flatten Codex namespace tools (compatibility)',
         flattenNamespacesDesc:
           'Disabled by default: Codex namespace tool declarations are forwarded as-is on /responses, which is what the ChatGPT Codex backend expects. Enable only when this OAuth account is routed to a relay that rejects namespace tools — flattening renames them to namespace__tool, which breaks models that address collaboration tools as functions.<namespace>.<tool>. Compaction requests always flatten regardless of this switch.',
