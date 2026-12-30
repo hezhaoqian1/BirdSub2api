@@ -140,11 +140,15 @@ func openAIResponsesInstructionsEchoRestoreValue(c *gin.Context) string {
 }
 
 func restoreOpenAIResponsesInstructionsAtPath(data []byte, path, restore string) []byte {
-	if restore == "" || !bytes.Contains(data, openAIResponsesInstructionsFieldMarker) {
+	if restore == "" {
 		return data
 	}
-	if !gjson.GetBytes(data, path).Exists() {
-		return data
+	if !bytes.Contains(data, openAIResponsesInstructionsFieldMarker) || !gjson.GetBytes(data, path).Exists() {
+		// 部分上游在没有 instructions 时整个省略该字段；客户端传过的取值仍要补回。
+		objectPath := strings.TrimSuffix(path, "instructions") + "object"
+		if restore == "null" || gjson.GetBytes(data, objectPath).String() != "response" {
+			return data
+		}
 	}
 	restored, err := sjson.SetRawBytes(data, path, []byte(restore))
 	if err != nil {
@@ -168,7 +172,7 @@ func restoreOpenAIResponsesInstructionsEchoInResponse(c *gin.Context, body []byt
 // restoreOpenAIResponsesInstructionsEchoInSSEBody 逐个 data 行还原整段 SSE 文本里的回显。
 func restoreOpenAIResponsesInstructionsEchoInSSEBody(c *gin.Context, body string) string {
 	restore := openAIResponsesInstructionsEchoRestoreValue(c)
-	if restore == "" || !strings.Contains(body, `"instructions"`) {
+	if restore == "" || (restore == "null" && !strings.Contains(body, `"instructions"`)) {
 		return body
 	}
 	lines := strings.Split(body, "\n")

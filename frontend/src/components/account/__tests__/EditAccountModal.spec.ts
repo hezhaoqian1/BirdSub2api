@@ -2706,6 +2706,34 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     ).toBe('false')
     wrapper.unmount()
   })
+  it('loads and saves the OpenAI cacheable instructions switch without dropping other extra fields', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 23,
+      name: 'OpenAI relay',
+      platform: 'openai',
+      credentials: { api_key: 'sk-test', base_url: 'https://relay.example' },
+      extra: { openai_cacheable_instructions: true, openai_passthrough: true }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const toggle = wrapper.get('[data-testid="openai-cacheable-instructions-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      openai_cacheable_instructions: true,
+      openai_passthrough: true
+    })
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('openai_cacheable_instructions')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_passthrough).toBe(true)
+    wrapper.unmount()
+  })
+
   it('loads and saves the DeepSeek thinking-off rewrite switch without dropping other extra fields', async () => {
     const account = {
       ...buildAccount(),
