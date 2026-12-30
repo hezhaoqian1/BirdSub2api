@@ -4,6 +4,7 @@ package service
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -76,10 +77,10 @@ func TestCacheStoragePricePerTokenHourPriority(t *testing.T) {
 	require.InDelta(t, 2e-6, billing.CacheStoragePricePerTokenHour("gemini-3.8-flash"), 1e-15, "价格表配置值优先于内置型号价")
 	require.InDelta(t, 0.7e-6, billing.CacheStoragePricePerTokenHour("gemini-3.9-flash"), 1e-15, "价格表配置值优先于内置系列兜底价")
 	require.InDelta(t, 4.5e-6, billing.CacheStoragePricePerTokenHour("gemini-2.5-pro"), 1e-15, "价格表条目缺存储价时取内置型号价")
-	require.InDelta(t, 0.5e-6, billing.CacheStoragePricePerTokenHour("gemini-3.7-flash"), 1e-15, "价格表无条目时取内置型号价")
+	require.InDelta(t, 0.5e-6, billing.cacheStoragePricePerTokenHourAt("gemini-3.7-flash", time.Date(2026, time.December, 29, 0, 0, 0, 0, time.UTC)), 1e-15, "价格表无条目时取内置型号价")
 	require.InDelta(t, 4.5e-6, billing.CacheStoragePricePerTokenHour("gemini-3.9-pro"), 1e-15, "内置型号未命中时取系列兜底价")
 	require.Zero(t, billing.CacheStoragePricePerTokenHour("customer-alias"))
 
 	noCatalog := NewBillingService(&config.Config{}, nil)
-	require.InDelta(t, 0.5e-6, noCatalog.CacheStoragePricePerTokenHour("gemini-3.8-flash"), 1e-15, "无价格服务时取内置价")
+	require.InDelta(t, 0.5e-6, noCatalog.cacheStoragePricePerTokenHourAt("gemini-3.8-flash", time.Date(2026, time.December, 29, 0, 0, 0, 0, time.UTC)), 1e-15, "无价格服务时取内置价")
 }

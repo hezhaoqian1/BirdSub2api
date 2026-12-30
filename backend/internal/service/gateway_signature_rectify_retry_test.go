@@ -222,9 +222,21 @@ func TestForwardAsResponses_SignatureErrorSurfacesWhenRectifierOff(t *testing.T)
 	require.Contains(t, rec.Body.String(), "signature")
 }
 
-func TestForwardAsChatCompletions_SignatureErrorIsRectifiedAndRetriedOnce(t *testing.T) {
+// Chat Completions 自 v0.2.33 起会用 reasoning_details 回放签名 thinking。签名被拒时删掉这些块重试
+// 一次，不看全局整流开关；账号单独设为「始终关闭」时原样返回 400（蒸馏分组依赖这个行为）。
+func TestForwardAsChatCompletions_SignatureErrorFollowsAccountRectifierMode(t *testing.T) {
+	for mode, wantCalls := range map[string]int{
+		SignatureRectifierModeDefault:  2,
+		SignatureRectifierModeEnabled:  2,
+		SignatureRectifierModeDisabled: 1,
+	} {
+		t.Run(mode, func(t *testing.T) { testChatSignatureErrorByAccountMode(t, mode, wantCalls) })
+	}
+}
+
+func testChatSignatureErrorByAccountMode(t *testing.T, mode string, wantCalls int) {
 	gin.SetMode(gin.TestMode)
-	body := `{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"high"}`
+	body := `{"model":"claude-opus-5-5","messages":` + toolRoundWithReasoningDetails + `}`
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
@@ -237,15 +249,21 @@ func TestForwardAsChatCompletions_SignatureErrorIsRectifiedAndRetriedOnce(t *tes
 		httpUpstream:   upstream,
 		settingService: signatureRectifySettingService(rectifierAllOnJSON),
 	}
-	account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "fixture-key"}}
+	account := &Account{ID: 1, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture-key"}, Extra: map[string]any{signatureRectifierExtraKey: mode}}
 
 	result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(body), nil)
 
+	require.Len(t, upstream.bodies, wantCalls)
+	require.Contains(t, string(upstream.bodies[0]), `"signature"`)
+	if wantCalls == 1 {
+		require.Error(t, err)
+		require.Contains(t, rec.Body.String(), "signature")
+		return
+	}
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Len(t, upstream.bodies, 2)
-	require.True(t, gjson.GetBytes(upstream.bodies[0], "thinking").Exists())
-	require.False(t, gjson.GetBytes(upstream.bodies[1], "thinking").Exists())
+	require.NotContains(t, string(upstream.bodies[1]), `"signature"`)
 }
 
 func TestSignatureRectifyRetryBody_Guards(t *testing.T) {

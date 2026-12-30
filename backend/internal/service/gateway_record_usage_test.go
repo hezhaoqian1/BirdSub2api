@@ -195,6 +195,7 @@ func TestGatewayServiceRecordUsage_PreservesRequestedAndUpstreamModels(t *testin
 }
 
 func TestGatewayServiceRecordUsage_GeminiFlashThinkingTierUsesCatalogPrice(t *testing.T) {
+	keepGeminiFlashPromo(t)
 	for _, baseModel := range []string{"gemini-3.7-flash", "gemini-3.8-flash"} {
 		t.Run(baseModel, func(t *testing.T) {
 			usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
