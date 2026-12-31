@@ -868,7 +868,10 @@ export default {
       deepseek: {
         thinkingOffViaEffort: 'Turn thinking off with reasoning_effort=none',
         thinkingOffViaEffortDesc:
-          'When a client sends thinking.type=disabled, forward only reasoning_effort=none instead. Use for upstreams that ignore disabled and keep thinking. Other requests are unchanged. Off by default.'
+          'When a client sends thinking.type=disabled, forward only reasoning_effort=none instead. Use for upstreams that ignore disabled and keep thinking. Other requests are unchanged. Off by default.',
+        fillAssistantContent: 'Fill in empty content on assistant history',
+        fillAssistantContentDesc:
+          'When an assistant message in the history has no content and no tool calls, add content: "" before forwarding. Use for upstreams that reject such messages with a 400. Nothing else changes. Off by default.'
       },
       anthropic: {
         apiKeyPassthrough: 'Auto passthrough (auth only)',

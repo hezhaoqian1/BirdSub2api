@@ -2565,7 +2565,7 @@
         </div>
       </div>
 
-      <!-- DeepSeek API Key：关思考改用 reasoning_effort=none -->
+      <!-- DeepSeek API Key：关思考改用 reasoning_effort=none；缺 content 的 assistant 历史补空 -->
       <div
         v-if="account?.platform === 'deepseek' && account?.type === 'apikey'"
         class="border-t border-gray-200 pt-4 dark:border-dark-600"
@@ -2593,6 +2593,33 @@
               :class="[
                 'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
                 deepseekThinkingOffViaEffort ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
+        <div class="mt-4 flex items-center justify-between gap-4">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.deepseek.fillAssistantContent') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.deepseek.fillAssistantContentDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            data-testid="deepseek-fill-assistant-content-toggle"
+            :aria-checked="deepseekFillAssistantContent"
+            :aria-label="t('admin.accounts.deepseek.fillAssistantContent')"
+            @click="deepseekFillAssistantContent = !deepseekFillAssistantContent"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              deepseekFillAssistantContent ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                deepseekFillAssistantContent ? 'translate-x-5' : 'translate-x-0'
               ]"
             />
           </button>
@@ -4592,6 +4619,7 @@ const anthropicPassthroughEnabled = ref(false)
 const signatureRectifierMode = ref<'default' | 'enabled' | 'disabled'>('default')
 const anthropicForceUpstreamStreamEnabled = ref(false)
 const deepseekThinkingOffViaEffort = ref(false)
+const deepseekFillAssistantContent = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
@@ -5188,6 +5216,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   signatureRectifierMode.value = 'default'
   anthropicForceUpstreamStreamEnabled.value = false
   deepseekThinkingOffViaEffort.value = false
+  deepseekFillAssistantContent.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
@@ -5282,6 +5311,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   }
   if (newAccount.platform === 'deepseek' && newAccount.type === 'apikey') {
     deepseekThinkingOffViaEffort.value = extra?.deepseek_thinking_off_via_effort === true
+    deepseekFillAssistantContent.value = extra?.deepseek_fill_assistant_content === true
   }
   if (newAccount.platform === 'anthropic' && newAccount.type === 'apikey') {
     anthropicPassthroughEnabled.value = extra?.anthropic_passthrough === true
@@ -6804,7 +6834,7 @@ const handleSubmit = async () => {
       updatePayload.extra = newExtra
     }
 
-    // DeepSeek API Key：关思考改写开关，缺省即关闭，不写空值
+    // DeepSeek API Key：关思考改写、补空 content 两个开关，缺省即关闭，不写空值
     if (props.account.platform === 'deepseek' && props.account.type === 'apikey') {
       const currentExtra = (updatePayload.extra as Record<string, unknown>) || (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
@@ -6812,6 +6842,11 @@ const handleSubmit = async () => {
         newExtra.deepseek_thinking_off_via_effort = true
       } else {
         delete newExtra.deepseek_thinking_off_via_effort
+      }
+      if (deepseekFillAssistantContent.value) {
+        newExtra.deepseek_fill_assistant_content = true
+      } else {
+        delete newExtra.deepseek_fill_assistant_content
       }
       updatePayload.extra = newExtra
     }

@@ -987,7 +987,10 @@ export default {
       deepseek: {
         thinkingOffViaEffort: '关思考改用 reasoning_effort=none',
         thinkingOffViaEffortDesc:
-          '客户传 thinking.type=disabled 时，改成只传 reasoning_effort=none 再发给上游。用于上游会忽略 disabled、照样思考的渠道；其他请求不受影响，默认关闭。'
+          '客户传 thinking.type=disabled 时，改成只传 reasoning_effort=none 再发给上游。用于上游会忽略 disabled、照样思考的渠道；其他请求不受影响，默认关闭。',
+        fillAssistantContent: '历史回答缺 content 时补空字符串',
+        fillAssistantContentDesc:
+          '历史里的 assistant 消息没有 content、也没有工具调用时，补上 content: "" 再发给上游。用于会因此返回 400 的渠道；其他内容不变，默认关闭。'
       },
       anthropic: {
         apiKeyPassthrough: '自动透传（仅替换认证）',
