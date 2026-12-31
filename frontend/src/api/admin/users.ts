@@ -438,6 +438,65 @@ export async function getActiveRequests(id: number): Promise<ActiveRequestsRespo
   return data
 }
 
+export interface RequestCaptureStatus {
+  enabled: boolean
+  expires_at: string | null
+  retention_days: number
+  max_records: number
+}
+
+export interface RequestCapture {
+  id: number
+  created_at: string
+  user_id: number
+  api_key_id: number
+  api_key_name: string
+  group_id: number
+  group_name: string
+  account_id: number
+  account_name: string
+  client_request_id: string
+  method: string
+  path: string
+  model: string
+  status_code: number
+  duration_ms: number
+  body_bytes: number
+  /** JSON: [{name, value}]，仅详情接口返回 */
+  headers?: string
+  /** JSON: 字段概要 + 请求体片段，仅详情接口返回 */
+  snapshot?: string
+}
+
+/** 某个用户的请求记录开关 */
+export async function getRequestCaptureStatus(id: number): Promise<RequestCaptureStatus> {
+  const { data } = await apiClient.get<RequestCaptureStatus>(`/admin/users/${id}/request-capture`)
+  return data
+}
+
+/** 打开请求记录 days 天；days 为 0 时立即关闭 */
+export async function updateRequestCapture(id: number, days: number): Promise<RequestCaptureStatus> {
+  const { data } = await apiClient.put<RequestCaptureStatus>(`/admin/users/${id}/request-capture`, { days })
+  return data
+}
+
+export async function listRequestCaptures(id: number, page: number, pageSize: number): Promise<PaginatedResponse<RequestCapture>> {
+  const { data } = await apiClient.get<PaginatedResponse<RequestCapture>>(`/admin/users/${id}/request-captures`, {
+    params: { page, page_size: pageSize }
+  })
+  return data
+}
+
+export async function getRequestCapture(id: number, captureId: number): Promise<RequestCapture> {
+  const { data } = await apiClient.get<RequestCapture>(`/admin/users/${id}/request-captures/${captureId}`)
+  return data
+}
+
+export async function clearRequestCaptures(id: number): Promise<{ deleted: number }> {
+  const { data } = await apiClient.delete<{ deleted: number }>(`/admin/users/${id}/request-captures`)
+  return data
+}
+
 export const usersAPI = {
   list,
   getById,
@@ -459,6 +518,11 @@ export const usersAPI = {
   updatePlatformQuotas,
   resetPlatformQuotaWindow,
   getActiveRequests,
+  getRequestCaptureStatus,
+  updateRequestCapture,
+  listRequestCaptures,
+  getRequestCapture,
+  clearRequestCaptures,
 }
 
 export default usersAPI
