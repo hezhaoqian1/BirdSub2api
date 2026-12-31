@@ -79,6 +79,25 @@ func WithRequestBodyObserver(ctx context.Context, observer RequestBodyObserver) 
 	return context.WithValue(ctx, requestBodyObserverKey{}, observer)
 }
 
+type requestBodyObservers []RequestBodyObserver
+
+func (o requestBodyObservers) ObserveRequestBody(body []byte) {
+	for _, observer := range o {
+		observer.ObserveRequestBody(body)
+	}
+}
+
+// AddRequestBodyObserver 与 WithRequestBodyObserver 相同，但保留 context 上已有的观察者。
+func AddRequestBodyObserver(ctx context.Context, observer RequestBodyObserver) context.Context {
+	if ctx == nil || observer == nil {
+		return ctx
+	}
+	if existing, ok := ctx.Value(requestBodyObserverKey{}).(RequestBodyObserver); ok && existing != nil {
+		observer = requestBodyObservers{existing, observer}
+	}
+	return WithRequestBodyObserver(ctx, observer)
+}
+
 func notifyRequestBodyObserver(req *http.Request, body []byte) {
 	if req == nil {
 		return

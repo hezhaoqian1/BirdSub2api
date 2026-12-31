@@ -766,6 +766,16 @@
                 {{ t('admin.users.platformQuota.menuItem') }}
               </button>
 
+              <!-- Request Capture -->
+              <button
+                @click="requestCaptureUser = user; closeActionMenu()"
+                class="flex w-full items-center gap-2 px-4 py-2 text-sm text-gray-700 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-dark-700"
+                data-testid="user-request-capture"
+              >
+                <Icon name="terminal" size="sm" class="text-gray-400" :stroke-width="2" />
+                {{ t('admin.users.requestCapture.menuItem') }}
+              </button>
+
               <!-- Balance History -->
               <button
                 @click="handleBalanceHistory(user); closeActionMenu()"
@@ -831,6 +841,7 @@
     />
     <ActiveRequestsDialog :show="showActiveRequests" mode="user" :target="activeRequestsTarget" @close="closeActiveRequests" />
     <UserBalanceHistoryModal :show="showBalanceHistoryModal" :user="balanceHistoryUser" @close="closeBalanceHistoryModal" @deposit="handleDepositFromHistory" @withdraw="handleWithdrawFromHistory" />
+    <UserRequestCaptureModal :show="requestCaptureUser !== null" :user="requestCaptureUser" @close="requestCaptureUser = null" />
     <GroupReplaceModal :show="showGroupReplaceModal" :user="groupReplaceUser" :old-group="groupReplaceOldGroup" :all-groups="allGroups" @close="closeGroupReplaceModal" @success="loadUsers" />
     <UserAttributesConfigModal :show="showAttributesModal" @close="handleAttributesModalClose" />
   </AppLayout>
@@ -875,6 +886,7 @@ import UserAllowedGroupsModal from '@/components/admin/user/UserAllowedGroupsMod
 import UserBalanceModal from '@/components/admin/user/UserBalanceModal.vue'
 import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
 import UserBalanceWatchModal from '@/components/admin/user/UserBalanceWatchModal.vue'
+import UserRequestCaptureModal from '@/components/admin/user/UserRequestCaptureModal.vue'
 import { listUserWatches } from '@/api/admin/securityAlerts'
 import type { UserBalanceWatch } from '@/api/admin/securityAlerts'
 import ActiveRequestsDialog from '@/components/admin/ActiveRequestsDialog.vue'
@@ -1570,6 +1582,7 @@ const balanceUser = ref<AdminUser | null>(null)
 const balanceOperation = ref<'add' | 'subtract'>('add')
 
 // Balance watch (企业微信余额提醒) state
+const requestCaptureUser = ref<AdminUser | null>(null)
 const showBalanceWatchModal = ref(false)
 const balanceWatchUser = ref<AdminUser | null>(null)
 const balanceWatches = ref<Record<number, UserBalanceWatch>>({})

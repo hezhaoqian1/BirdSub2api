@@ -84,6 +84,9 @@ type OpsService struct {
 	runtimeRefreshSuccess        atomic.Uint64
 	runtimeRefreshFailure        atomic.Uint64
 	runtimeRefreshLastFailureLog atomic.Int64
+
+	// requestCapture 是按用户临时开启的请求记录；nil 表示未启用（如测试）。
+	requestCapture *RequestCaptureService
 }
 
 // CleanupReloader 由 OpsCleanupService 实现。
@@ -141,6 +144,14 @@ func NewOpsService(
 	svc.initRuntimeSettings(context.Background())
 	svc.applyRuntimeLogConfigOnStartup(context.Background())
 	return svc
+}
+
+// RequestCapture 返回请求记录服务；可能为 nil，其方法对 nil 接收者安全。
+func (s *OpsService) RequestCapture() *RequestCaptureService {
+	if s == nil {
+		return nil
+	}
+	return s.requestCapture
 }
 
 func (s *OpsService) RequireMonitoringEnabled(ctx context.Context) error {

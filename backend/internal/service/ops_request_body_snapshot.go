@@ -60,6 +60,14 @@ func BuildOpsRequestBodySnapshot(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
+	encoded, err := json.Marshal(buildOpsRequestBodySnapshot(body, isSensitiveKey))
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func buildOpsRequestBodySnapshot(body []byte, sensitive func(string) bool) OpsRequestBodySnapshot {
 	snapshot := OpsRequestBodySnapshot{
 		Summary: OpsRequestBodySummary{SizeBytes: len(body)},
 	}
@@ -77,22 +85,17 @@ func BuildOpsRequestBodySnapshot(body []byte) string {
 			snapshot.Summary.Format = OpsRequestBodyFormatText
 		}
 		if len(body) <= OpsRequestBodySnapshotHeadBytes+OpsRequestBodySnapshotTailBytes {
-			snapshot.Body = redactOpsRequestSnapshotText(string(body))
+			snapshot.Body = redactOpsRequestSnapshotTextWith(string(body), sensitive)
 		} else {
 			headEnd := opsRuneAlignedHeadEnd(body, OpsRequestBodySnapshotHeadBytes)
 			tailStart := opsRuneAlignedTailStart(body, len(body)-OpsRequestBodySnapshotTailBytes)
 			snapshot.Truncated = true
-			snapshot.Head = redactOpsRequestSnapshotText(string(body[:headEnd]))
-			snapshot.Tail = redactOpsRequestSnapshotText(string(body[tailStart:]))
+			snapshot.Head = redactOpsRequestSnapshotTextWith(string(body[:headEnd]), sensitive)
+			snapshot.Tail = redactOpsRequestSnapshotTextWith(string(body[tailStart:]), sensitive)
 			snapshot.OmittedBytes = tailStart - headEnd
 		}
 	}
-
-	encoded, err := json.Marshal(snapshot)
-	if err != nil {
-		return ""
-	}
-	return string(encoded)
+	return snapshot
 }
 
 // opsRequestBodyLooksBinary 以开头一段判断请求体是否为二进制（含 NUL 或非 UTF-8）。
@@ -261,6 +264,10 @@ var opsSnapshotKVPattern = regexp.MustCompile(`"((?:[^"\\]|\\.){1,128})"\s*:\s*"
 // 擦除凭据类字段的字符串值，例如 mcp_servers[].authorization_token、api_key。
 // 只做文本级替换，非敏感内容保持原样，便于直接复制重放。
 func redactOpsRequestSnapshotText(text string) string {
+	return redactOpsRequestSnapshotTextWith(text, isSensitiveKey)
+}
+
+func redactOpsRequestSnapshotTextWith(text string, sensitive func(string) bool) string {
 	matches := opsSnapshotKVPattern.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return text
@@ -269,7 +276,7 @@ func redactOpsRequestSnapshotText(text string) string {
 	last := 0
 	for _, m := range matches {
 		key := text[m[2]:m[3]]
-		if !isSensitiveKey(key) || m[5] == m[4] {
+		if !sensitive(key) || m[5] == m[4] {
 			continue
 		}
 		_, _ = b.WriteString(text[last:m[4]])

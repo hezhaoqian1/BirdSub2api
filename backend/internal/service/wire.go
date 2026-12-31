@@ -785,6 +785,7 @@ func ProvideOpsService(
 	settingService *SettingService,
 	authCacheInvalidationWorker *AuthCacheInvalidationWorker,
 	apiKeyService *APIKeyService,
+	db *sql.DB,
 ) *OpsService {
 	svc := NewOpsService(
 		opsRepo,
@@ -808,6 +809,8 @@ func ProvideOpsService(
 	svc.authCacheInvalidationWorker = authCacheInvalidationWorker
 	svc.apiKeyService = apiKeyService
 	svc.StartRuntimeSettingsRefresh(context.Background())
+	svc.requestCapture = NewRequestCaptureService(db)
+	svc.requestCapture.Start(context.Background())
 	return svc
 }
 
