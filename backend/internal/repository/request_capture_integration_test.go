@@ -70,3 +70,37 @@ func TestRequestCaptureServiceRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, total)
 }
+
+// 超出条数上限时只删最旧的，其他用户不受影响。
+func TestRequestCaptureServiceKeepsNewestRecordsPerUser(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	const userID, otherID = int64(987003), int64(987004)
+	clean := func() {
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM request_captures WHERE user_id IN ($1, $2)", userID, otherID)
+	}
+	clean()
+	t.Cleanup(func() { cancel(); clean() })
+	svc := service.NewRequestCaptureService(integrationDB)
+	status, err := svc.Status(ctx, userID)
+	require.NoError(t, err)
+
+	const extra = 3
+	_, err = integrationDB.ExecContext(ctx, `INSERT INTO request_captures (user_id, created_at, path)
+SELECT $1::bigint, NOW(), 'n' || i FROM generate_series(1, $2::int) AS i ORDER BY i`, userID, status.MaxRecords+extra)
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `INSERT INTO request_captures (user_id, created_at, path) VALUES ($1, NOW(), 'other')`, otherID)
+	require.NoError(t, err)
+
+	svc.Start(ctx)
+	require.Eventually(t, func() bool {
+		_, total, err := svc.List(ctx, userID, 1, 1)
+		return err == nil && total == int64(status.MaxRecords)
+	}, 30*time.Second, 100*time.Millisecond)
+	oldest, _, err := svc.List(ctx, userID, status.MaxRecords, 1)
+	require.NoError(t, err)
+	require.Len(t, oldest, 1)
+	require.Equal(t, "n4", oldest[0].Path)
+	_, total, err := svc.List(ctx, otherID, 1, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, total)
+}

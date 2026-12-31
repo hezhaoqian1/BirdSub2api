@@ -17,7 +17,7 @@ import (
 const (
 	RequestCaptureMaxDays       = 30
 	requestCaptureRetention     = 7 * 24 * time.Hour
-	requestCaptureMaxPerUser    = 5000
+	requestCaptureMaxPerUser    = 100000
 	requestCaptureQueueSize     = 128
 	requestCaptureRefreshPeriod = 15 * time.Second
 	requestCaptureCleanupPeriod = time.Hour
@@ -195,14 +195,16 @@ func (s *RequestCaptureService) cleanup(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM request_captures WHERE created_at < $1`, s.now().Add(-requestCaptureRetention)); err != nil {
 		return err
 	}
+	// MATERIALIZED 保证每个用户的界线只算一次；否则它可能被并进连接条件，对每一行重算而超时。
 	_, err := s.db.ExecContext(ctx, `
-DELETE FROM request_captures c
-USING (
+WITH k AS MATERIALIZED (
     SELECT u.user_id, (
         SELECT id FROM request_captures WHERE user_id = u.user_id ORDER BY id DESC OFFSET $1 LIMIT 1
     ) AS cutoff_id
     FROM (SELECT DISTINCT user_id FROM request_captures) u
-) k
+)
+DELETE FROM request_captures c
+USING k
 WHERE c.user_id = k.user_id AND c.id <= k.cutoff_id`, requestCaptureMaxPerUser)
 	return err
 }
