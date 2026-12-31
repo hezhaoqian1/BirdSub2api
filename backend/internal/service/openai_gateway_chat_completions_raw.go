@@ -220,6 +220,7 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	upstreamBody = clampModelMaxOutputTokens(upstreamBody, chatOutputLimitKeys, upstreamModel, billingModel, originalModel)
 	upstreamBody = normalizeDeepSeekChatMaxTokens(account, upstreamBody)
 	upstreamBody = rewriteDeepSeekChatDisabledThinking(account, upstreamBody)
+	upstreamBody = fillDeepSeekChatAssistantContent(account, upstreamBody)
 
 	logger.L().Debug("openai chat_completions raw: forwarding without protocol conversion",
 		zap.Int64("account_id", account.ID),

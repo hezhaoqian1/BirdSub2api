@@ -2762,6 +2762,57 @@ describe('EditAccountModal ollama_cloud regressions', () => {
     wrapper.unmount()
   })
 
+  it('loads and saves the DeepSeek fill-assistant-content switch independently of the thinking-off switch', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 23,
+      name: 'DeepSeek relay',
+      platform: 'deepseek',
+      credentials: { api_key: 'sk-test', base_url: 'https://relay.example' },
+      extra: { deepseek_fill_assistant_content: true, deepseek_thinking_off_via_effort: true }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const toggle = wrapper.get('[data-testid="deepseek-fill-assistant-content-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).toMatchObject({
+      deepseek_fill_assistant_content: true,
+      deepseek_thinking_off_via_effort: true
+    })
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('deepseek_fill_assistant_content')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.deepseek_thinking_off_via_effort).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('leaves the DeepSeek fill-assistant-content switch off for accounts that never set it', async () => {
+    const account = {
+      ...buildAccount(),
+      id: 24,
+      name: 'DeepSeek official',
+      platform: 'deepseek',
+      credentials: { api_key: 'sk-test', base_url: 'https://relay.example' },
+      extra: { openai_responses_mode: 'force_responses' }
+    } as any
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    expect(
+      wrapper.get('[data-testid="deepseek-fill-assistant-content-toggle"]').attributes('aria-checked')
+    ).toBe('false')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('deepseek_fill_assistant_content')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_responses_mode).toBe('force_responses')
+    wrapper.unmount()
+  })
+
   it('loads and saves the per-account signature rectifier override for Anthropic API key accounts', async () => {
     const account = {
       ...buildAccount(),
